@@ -59,6 +59,7 @@ bool local_player_pos(double out[3], const void** character)
 
 int g_push_hz = 180;
 uint64_t g_push_refined = 0, g_push_refined_substeps = 0;
+uint64_t g_push_idle = 0; // walking, host ready, but nothing simulated here: the game's own step
 ULONGLONG g_push_log = 0;
 bool g_push_step_refined = false;
 
@@ -173,7 +174,7 @@ void audit_support(const uint8_t* world, const void** touched, int nt)
         auto so=rd<const uint8_t*>(b,0x1f8);
         auto owner=so?rd<const uint8_t*>(so,0xc0):nullptr;
         int kind=owner?rd<int>(owner,0):-1;
-        int movable=kind==3?rd<int>(owner,0x40):-1; // movable owner at +220, kind +260
+        int movable=kind==3?rd<int>(owner,0x40):-1;
         int contacts=0,support=0,static_contacts=0;
         double deepest=0,up=0,physical_depth=0,physical_ny=0; int physical=0;
         for(int i=0;i<nm;i++) {
@@ -220,16 +221,20 @@ bool install()
 {
     g_push_hz = GetPrivateProfileIntW(L"push", L"client_physics_hz", 180, settings_ini());
     g_solver_ab = GetPrivateProfileIntW(L"touch",L"solver_ab",0,settings_ini()) != 0;
-    g_support_on = GetPrivateProfileIntW(L"touch",L"support_audit",1,settings_ini()) != 0;
+    g_support_on = GetPrivateProfileIntW(L"touch",L"support_audit",0,settings_ini()) != 0;
+    g_launch_trace = GetPrivateProfileIntW(L"touch",L"launch_trace",0,settings_ini()) != 0;
     g_on = GetPrivateProfileIntW(L"touch", L"census", 1, settings_ini()) != 0;
     g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
     if (!g_is_host) g_on = false;
+    g_char_held = game_field("character", 0x2110), g_char_yaw = game_field("character", 0x2400);
+    g_char_pitch = game_field("character", 0x2404);
+    if (!g_char_held || !g_char_yaw || !g_char_pitch) g_char_yaw = 0; // launch trace off on this build
     swlog("touch census: %s", g_on ? "on (client: the bodies your character touches, for network_fixes' object push log)"
                                    : "off");
     return true;
 }
 
-HookRegistrar reg{{"touch census", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"touch census", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace
 
@@ -312,9 +317,14 @@ void __cdecl character_launch_end(const void* world) {
     __except(EXCEPTION_EXECUTE_HANDLER) {g_launch_pending=false;}
 }
 
+int push_units_live(); // object_push.cpp
+
 double __cdecl push_fixed_step(double elapsed, int max_substeps, double native_fixed, int local_walking)
 {
-    double fixed = push_step::fixed(native_fixed, elapsed, max_substeps, g_push_hz, swml_client_push_ready() != 0, local_walking != 0);
+    const bool ready = swml_client_push_ready() != 0;
+    const bool pushing = ready && push_units_live() > 0;
+    if (ready && local_walking && !pushing) ++g_push_idle;
+    double fixed = push_step::fixed(native_fixed, elapsed, max_substeps, g_push_hz, pushing, local_walking != 0);
     g_push_step_refined = fixed < native_fixed;
     if (g_push_step_refined) ++g_push_refined;
     return fixed;
@@ -326,10 +336,12 @@ void __cdecl physics_step_end(const void* world, double fixed, int steps)
     if (g_push_step_refined) g_push_refined_substeps += steps > 0 ? steps : 0;
     if (!g_push_log) g_push_log = now;
     if (now - g_push_log >= 5000) {
-        if (g_push_refined)
-            swlog("client push substeps 5s: %llu calls refined from native 60 Hz to %d Hz, %.2f actual substeps/call; elapsed simulation time unchanged",
-                  (unsigned long long)g_push_refined, g_push_hz, double(g_push_refined_substeps) / g_push_refined);
-        g_push_refined = g_push_refined_substeps = 0;
+        if (g_push_refined || g_push_idle)
+            swlog("client push substeps 5s: %llu calls refined from native 60 Hz to %d Hz, %.2f actual substeps/call; "
+                  "%llu walking calls left at 60 Hz (nothing pushed); elapsed simulation time unchanged",
+                  (unsigned long long)g_push_refined, g_push_hz,
+                  g_push_refined ? double(g_push_refined_substeps) / g_push_refined : 0.0, (unsigned long long)g_push_idle);
+        g_push_refined = g_push_refined_substeps = g_push_idle = 0;
         g_push_log = now;
     }
     if (steps > 0) vehicle_push_step_end(world, fixed);

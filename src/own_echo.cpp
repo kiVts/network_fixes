@@ -15,8 +15,13 @@ namespace {
 constexpr uintptr_t kTickMessages = 0x14085aeb0;
 constexpr size_t kScanBytes = 0xA000;
 constexpr size_t kCharSeat = 0x2100, kCharOther = 0x2168;
-constexpr size_t kGameNoLocalInput[2] = {0x358, 0x35c}; // the sender's two skip flags (dwords)
-constexpr size_t kFields[3] = {0x23e0, 0x23e8, 0x2400}; // move, look (input copy), look
+constexpr size_t kGameNoInputA = 0x358, kGameNoInputB = 0x35c; // the sender's two skip flags (dwords)
+constexpr size_t kCharMove = 0x23e0, kCharLookCopy = 0x23e8, kCharLook = 0x2400; // the three copies' fields
+constexpr size_t kCharButtons = 0x23b0, kCharFlags = 0x23f0;                     // the seated copy's (with the looks)
+constexpr size_t kRecButtons = 0x1a10, kRecLook = 0x1a48, kRecFlags = 0x1a50;
+size_t g_char_seat = kCharSeat, g_char_other = kCharOther;
+size_t g_no_input[2] = {kGameNoInputA, kGameNoInputB};
+size_t g_fields[3] = {kCharMove, kCharLookCopy, kCharLook}; // move, look (input copy), look
 const uint8_t kHelperBytes[] = {0x8b, 0x02, 0x89, 0x01, 0x8b, 0x42, 0x04, 0x89, 0x41, 0x04, 0x48, 0x8b, 0xc1, 0xc3};
 
 using Copy_t = void*(__fastcall*)(uint8_t* dst, const uint8_t* src);
@@ -34,9 +39,9 @@ int own_walking(const uint8_t* ch)
 {
     __try {
         const uint8_t* g = tl_game;
-        if (!g || *reinterpret_cast<const int*>(g + kGameNoLocalInput[0]) || *reinterpret_cast<const int*>(g + kGameNoLocalInput[1]))
+        if (!g || *reinterpret_cast<const int*>(g + g_no_input[0]) || *reinterpret_cast<const int*>(g + g_no_input[1]))
             return 0; // the sender didn't write the character's input locally: the echo is its source
-        return ch == tl_own && !*reinterpret_cast<void* const*>(ch + kCharSeat) && !*reinterpret_cast<void* const*>(ch + kCharOther);
+        return ch == tl_own && !*reinterpret_cast<void* const*>(ch + g_char_seat) && !*reinterpret_cast<void* const*>(ch + g_char_other);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
@@ -59,7 +64,7 @@ void maybe_log()
 
 template <int F> void* __fastcall copy_detour(uint8_t* dst, const uint8_t* src)
 {
-    if (own_walking(dst - kFields[F]) == 1) {
+    if (own_walking(dst - g_fields[F]) == 1) {
         g_skipped.fetch_add(1, std::memory_order_relaxed);
         if (F == 2) maybe_log();
         return dst; // the helper returns its destination
@@ -74,21 +79,29 @@ const volatile uint8_t* g_is_host = nullptr;
 constexpr uintptr_t kIsHost = 0x140ceb6ff;
 constexpr size_t kGameWorld = 0xce190, kCtxPlayers = 0x1d8, kCtxLocalPeer = 0x338, kPlayerPeer = 0x80, kPlayerObj = 0x98,
                  kObjChar = 0x90;
+size_t g_game_world = kGameWorld, g_ctx_players = kCtxPlayers, g_ctx_peer = kCtxLocalPeer; // running build (install)
+size_t g_player_peer = kPlayerPeer, g_player_obj = kPlayerObj; // the player record's (game_field "player"; 1.15.28 grew it)
+// The seated copy: character field <- input record (world) field, bytes (running build's, set at install).
+struct SeatCopy {
+    size_t ch, rec, bytes;
+};
+SeatCopy g_seat_copy[4] = {{kCharButtons, kRecButtons, 16}, {kCharLookCopy, kRecLook, 8}, {kCharFlags, kRecFlags, 5},
+                           {kCharLook, kRecLook, 8}};
 
 // this player's own character: the local peer's entry in the handler's player ring (see the top), or null
 uint8_t* own_character(const uint8_t* ctx)
 {
     __try {
         if (!ctx) return nullptr;
-        uint16_t peer = *reinterpret_cast<const uint16_t*>(ctx + kCtxLocalPeer);
-        uint8_t* const* ring = *reinterpret_cast<uint8_t* const* const*>(ctx + kCtxPlayers);
-        uint32_t cap = *reinterpret_cast<const uint32_t*>(ctx + kCtxPlayers + 8), head = *reinterpret_cast<const uint32_t*>(ctx + kCtxPlayers + 12),
-                 count = *reinterpret_cast<const uint32_t*>(ctx + kCtxPlayers + 16);
+        uint16_t peer = *reinterpret_cast<const uint16_t*>(ctx + g_ctx_peer);
+        uint8_t* const* ring = *reinterpret_cast<uint8_t* const* const*>(ctx + g_ctx_players);
+        uint32_t cap = *reinterpret_cast<const uint32_t*>(ctx + g_ctx_players + 8), head = *reinterpret_cast<const uint32_t*>(ctx + g_ctx_players + 12),
+                 count = *reinterpret_cast<const uint32_t*>(ctx + g_ctx_players + 16);
         if (!ring || !cap || count > 256) return nullptr;
         for (uint32_t i = 0; i < count; i++) {
             const uint8_t* pl = ring[(head + i) % cap];
-            if (!pl || *reinterpret_cast<const uint16_t*>(pl + kPlayerPeer) != peer) continue;
-            const uint8_t* obj = *reinterpret_cast<uint8_t* const*>(pl + kPlayerObj);
+            if (!pl || *reinterpret_cast<const uint16_t*>(pl + g_player_peer) != peer) continue;
+            const uint8_t* obj = *reinterpret_cast<uint8_t* const*>(pl + g_player_obj);
             uint8_t* const* h = obj ? *reinterpret_cast<uint8_t* const* const*>(obj + kObjChar) : nullptr;
             return h ? *h : nullptr;
         }
@@ -101,14 +114,11 @@ uint8_t* own_character(const uint8_t* ctx)
 void write_seated(const uint8_t* game, uint8_t* ch)
 {
     __try {
-        if (*reinterpret_cast<const int*>(game + kGameNoLocalInput[0]) || *reinterpret_cast<const int*>(game + kGameNoLocalInput[1]))
+        if (*reinterpret_cast<const int*>(game + g_no_input[0]) || *reinterpret_cast<const int*>(game + g_no_input[1]))
             return;
-        const uint8_t* rec = *reinterpret_cast<uint8_t* const*>(game + kGameWorld);
-        if (!rec || !*reinterpret_cast<void* const*>(ch + kCharSeat)) return; // walking: the sender wrote it already
-        memcpy(ch + 0x23b0, rec + 0x1a10, 16); // buttons
-        memcpy(ch + 0x23e8, rec + 0x1a48, 8);  // look (input copy)
-        memcpy(ch + 0x23f0, rec + 0x1a50, 5);  // flag bytes
-        memcpy(ch + 0x2400, rec + 0x1a48, 8);  // look
+        const uint8_t* rec = *reinterpret_cast<uint8_t* const*>(game + g_game_world);
+        if (!rec || !*reinterpret_cast<void* const*>(ch + g_char_seat)) return; // walking: the sender wrote it already
+        for (const SeatCopy& c : g_seat_copy) memcpy(ch + c.ch, rec + c.rec, c.bytes); // buttons, look (input copy), flags, look
         g_seated_writes.fetch_add(1, std::memory_order_relaxed);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -144,10 +154,14 @@ uint8_t* alloc_near(uintptr_t target, size_t size)
 
 uint8_t* find_site(uint8_t* from, uint8_t* end, uint32_t field, uint8_t src_disp)
 {
-    uint8_t pat[13] = {0x48, 0x8D, 0x88, 0, 0, 0, 0, 0x49, 0x8D, 0x54, 0x24, src_disp, 0xE8};
-    memcpy(pat + 3, &field, 4);
-    for (uint8_t* p = from; p + sizeof pat + 4 <= end; p++)
-        if (!memcmp(p, pat, sizeof pat)) return p + 12;
+    uint8_t r12[13] = {0x48, 0x8D, 0x88, 0, 0, 0, 0, 0x49, 0x8D, 0x54, 0x24, src_disp, 0xE8};
+    uint8_t r13[12] = {0x48, 0x8D, 0x88, 0, 0, 0, 0, 0x49, 0x8D, 0x55, src_disp, 0xE8};
+    memcpy(r12 + 3, &field, 4);
+    memcpy(r13 + 3, &field, 4);
+    for (uint8_t* p = from; p + sizeof r12 + 4 <= end; p++) {
+        if (!memcmp(p, r12, sizeof r12)) return p + sizeof r12 - 1;
+        if (!memcmp(p, r13, sizeof r13)) return p + sizeof r13 - 1;
+    }
     return nullptr;
 }
 
@@ -166,14 +180,41 @@ bool install()
     }
     g_seat_look = GetPrivateProfileIntW(L"input", L"local_seat_look", 1, settings_ini()) != 0;
     g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
+    g_char_seat = game_field("character", kCharSeat);
+    g_char_other = game_field("character", kCharOther);
+    g_no_input[0] = game_field("game", kGameNoInputA);
+    g_no_input[1] = game_field("game", kGameNoInputB);
+    g_fields[0] = game_field("character", kCharMove);
+    g_fields[1] = game_field("character", kCharLookCopy);
+    g_fields[2] = game_field("character", kCharLook);
+    const size_t buttons = game_field("character", kCharButtons), flags = game_field("character", kCharFlags);
+    const size_t rec_buttons = game_field("simulation", kRecButtons), rec_look = game_field("simulation", kRecLook),
+                 rec_flags = game_field("simulation", kRecFlags);
+    g_seat_copy[0] = {buttons, rec_buttons, 16};
+    g_seat_copy[1] = {g_fields[1], rec_look, 8};
+    g_seat_copy[2] = {flags, rec_flags, 5};
+    g_seat_copy[3] = {g_fields[2], rec_look, 8};
+    g_game_world = game_field("game", kGameWorld);
+    g_ctx_players = game_field("session", kCtxPlayers);
+    g_ctx_peer = game_field("session", kCtxLocalPeer);
+    g_player_peer = game_field("player", kPlayerPeer);
+    g_player_obj = game_field("player", kPlayerObj);
+    bool fields = g_char_seat && g_char_other && g_no_input[0] && g_no_input[1] && g_game_world && g_ctx_players && g_ctx_peer &&
+                  g_player_peer && g_player_obj;
+    for (size_t f : g_fields) fields = fields && f;
+    for (const SeatCopy& c : g_seat_copy) fields = fields && c.ch && c.rec;
+    if (!fields) {
+        swlog("own echo: off (a character, session or game field it uses isn't known on this build)");
+        return true;
+    }
     auto* fn = reinterpret_cast<uint8_t*>(game_live(kTickMessages));
     if (!fn) return false;
     uint8_t* end = fn + kScanBytes;
     uint8_t* sites[3];
-    sites[0] = find_site(fn, end, 0x23e0, 0x14);
-    sites[1] = sites[0] ? find_site(sites[0], sites[0] + 0x40, 0x23e8, 0x1c) : nullptr;
-    sites[2] = sites[1] ? find_site(sites[1], sites[1] + 0x40, 0x2400, 0x1c) : nullptr;
-    if (!sites[2] || find_site(sites[0] + 1, end, 0x23e0, 0x14)) {
+    sites[0] = find_site(fn, end, uint32_t(g_fields[0]), 0x14);
+    sites[1] = sites[0] ? find_site(sites[0], sites[0] + 0x40, uint32_t(g_fields[1]), 0x1c) : nullptr;
+    sites[2] = sites[1] ? find_site(sites[1], sites[1] + 0x40, uint32_t(g_fields[2]), 0x1c) : nullptr;
+    if (!sites[2] || find_site(sites[0] + 1, end, uint32_t(g_fields[0]), 0x14)) {
         swlog("own echo: set_input_move's copies not found (or not unique) in the tick-message handler; off");
         return true;
     }
@@ -218,6 +259,6 @@ bool install()
     return true;
 }
 
-HookRegistrar reg{{"own input echo", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"own input echo", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace

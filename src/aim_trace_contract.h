@@ -3,8 +3,6 @@
 #include <cstdint>
 
 namespace aimtrace {
-// Checked against BOTH actual PE files by tools/check_aim_trace_native.py.
-// These are instruction contracts, not unverified offsets from cached C.
 inline constexpr uint8_t camera_angles[] = {
     0xf3,0x44,0x0f,0x11,0x9f,0x7c,0x06,0,0,
     0xf3,0x44,0x0f,0x11,0xa7,0x78,0x06,0,0};

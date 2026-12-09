@@ -1,3 +1,25 @@
+1.15.0: Updated for v1.15.28 (needs SWML 4.9.0); pushing vehicles works again.
+
+1.14.2: The world no longer stays slow when players are keeping up; the slow-player kick now targets whoever slows it.
+
+1.14.1: Host pacing fixes on dedicated servers, keeps players without the mod out of catch-up stutters, ignores single laggy connections.
+
+1.14.0: Players already in the game no longer stutter while others join; modded players download the world several times faster.
+
+1.13.2: Addon scripts on a host can read the world's actual tick rate.
+
+1.13.1: When the host opens the full-screen map or the workbench while other players are in the game, the world no longer slows down for everyone: it keeps its pace as long as the host's screen stays at 15 frames per second or more (setting "Host map and workbench keep the world's pace", host_map_workbench_pace; 0 = the game's own behaviour). Smoother host pacing, network and dedicated server fixes. The log now names connections that never finish joining ("unnamed client" rows).
+
+1.13.0: Fixes "ghost chunks" in multiplayer: when a player's game drops a piece of terrain the host still wants it to have, the host sends it again (works for players without the mod). The slow-player kick now waits five seconds before it acts, and addon scripts on a host can see and cancel it. On dedicated servers the terrain fix and the addon script functions start working with the next SWML update.
+
+1.12.3: The slow-player kick (kick_slow_players_tps) also judges players without the mod when host_pacing_for_vanilla is on.
+
+1.12.2: Host pacing for players without the mod now also counts players whose game runs very slowly, and keeps holding the world back while they fall behind instead of letting go and slowing down again later.
+
+1.12.1: Optional host pacing for players without the mod (host_pacing_for_vanilla, off by default).
+
+1.12.0: Dedicated server support; no self-pushing carts; faster pacing recovery; optional slow-player kick.
+
 1.11.18: Joining players now push vehicles and bounce suspensions as hard as the host.
 
 1.11.17: Walking into a car's wheels no longer crushes its suspension; the host pushes it.

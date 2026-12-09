@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "vehicle_push.h"
 #include "vehicle_push2.h"
+#include "push_fade.h"
 #include "log.h"
 #include "net_shared.h"
 #include "logic_trace.h"
@@ -42,6 +43,7 @@ constexpr KindDef kKinds[3] = {{0x18, 0x268}, {0x8, 0x230}, {0x10, 0x220}};
 constexpr size_t kKind0Type = 0x260;
 constexpr uint32_t kKind0TypeValue = 0xa3;
 constexpr size_t kVehicleId = 4, kVehicleBodies = 8, kVehicleType = 0x10, kBodyRecordSo = 0x718;
+size_t g_body_so = kBodyRecordSo;
 constexpr uint32_t kVehicleTypeValue = 5;
 constexpr size_t kSoBody = 0xb8, kSoFlags = 0x14;
 constexpr size_t kBodyBasis = 0x10, kBodyOrigin = 0x70, kBodyProxy = 0x180, kBodyFlags = 0x1a0, kBodyActivation = 0x1b0,
@@ -58,7 +60,9 @@ constexpr uint8_t kVehiclePart = 0x10; // wire kind of vehicle body i: 0x10 + i
 constexpr double kTouchMargin = 0.05, kMaxExtent = 4.0, kMaxVehicleExtent = 8.0;
 constexpr int kMaxLooseOwned = 5, kMaxVehiclesOwned = 1, kMaxVehicleBodies = 10;
 constexpr double kClaimAboveSeaM = 1.0, kReleaseAboveSeaM = 0.3;
-constexpr DWORD kReleaseAfterMs = 1000, kForceReleaseMs = 5000, kReleasingMs = 600, kDenyBlockMs = 3000, kHostCapFreshMs = 3000;
+constexpr DWORD kReleaseAfterMs = 1000, kReleasingMs = 600, kDenyBlockMs = 3000, kHostCapFreshMs = 3000;
+constexpr DWORD kRestHoldMs = 500, kMovingReleaseMs = 60000;
+constexpr double kReleaseFarM = 60;
 constexpr double kRestSpeed = 0.15, kRestSpin = 0.3, kStillM = 0.01;
 constexpr double kStandM = 0.2; // feet at most this far under the unit's top, above its footprint: standing on it
 constexpr DWORD kStillGapMs = 100;
@@ -72,11 +76,22 @@ constexpr DWORD kClaimStaleMs = 400;
 constexpr double kFirstClaimM = 2.0, kLostM = 5.0, kPosGain = 10.0, kRotGain = 10.0, kMaxCorrection = 4.0, kMaxSpin = 20.0,
                  kMaxCorrSpin = 6.0, kMaxSpeed = 20.0, kMaxAgeS = 0.2;
 constexpr double kDoneM = 0.03, kDoneRad = 0.035;
+// The client's claim rules, checked again on the host's copy (a modified or buggy client could claim anything): the
+// first claim needs the size limits above (times kHostSizeSlack: the copies' orientations and broadphase boxes differ a
+// little) and a remote player's character within kClaimNearM of the unit (the host shows it up to ~0.3 s late, and its
+// copy up to kFirstClaimM off); while steering, one within kKeepNearM across (the client keeps a moving unit up to
+// kReleaseFarM from its character). Vehicles: kMaxVehicleBodies in the ring, kHostAssemblyMax with the bodies joints hold.
+constexpr double kHostSizeSlack = 1.25, kClaimNearM = 6.0, kKeepNearM = kReleaseFarM + 10;
+constexpr int kHostAssemblyMax = 2 * kMaxVehicleBodies, kMaxRemote = 256;
 // push watch (host)
 constexpr double kWatchRadius = 3.0, kSinkM = 0.5;
 constexpr int kWatchTicks = 125; // 2 s
+// Hand-back on the game's pose stream (1.15.28 on, see the top): a vehicle body at most this far from the stream's sample
+// fades onto it (push_fade.h); farther, the old jump (safe_handoff.inc) is safer than sweeping it through the world.
+constexpr double kFadeMaxM = 3.0, kFadeMaxRad = 0.35;
 
 using PreStep_t = void(__fastcall*)(uint8_t* world, uint32_t tick);
+using PreStepD_t = void(__fastcall*)(uint8_t* world, double tick); // 1.15.28 on: the tick in xmm1
 using PostKinematic_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, const double* transform);
 using SetMasks_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, int group, int mask);
 using SetFlags_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, int flags);
@@ -84,6 +99,7 @@ using SetVec_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, const float* v);
 using LocalCharacter_t = const void*(__cdecl*)();
 
 PreStep_t g_orig_pre = nullptr;
+PreStepD_t g_orig_pre_d = nullptr;
 PostKinematic_t g_orig_kin = nullptr, g_orig_transform = nullptr;
 SetFlags_t g_set_flags = nullptr;
 SetMasks_t g_set_masks = nullptr;
@@ -92,6 +108,7 @@ const volatile uint8_t* g_is_host = nullptr;
 LocalCharacter_t g_local_char = nullptr;
 DWORD g_local_looked = 0;
 bool g_on = false, g_vehicles_on = false, g_outside_ok = false;
+bool g_fade_handoff = false; // vehicles go back through a fade into the game's pose stream (game 1.15.28 on)
 DWORD(WINAPI* tick_now)() = &GetTickCount; // the clock (tests set their own)
 
 // --- pure parts (unit tested) -----------------------------------------------------------------------------------------
@@ -335,7 +352,9 @@ uint8_t* vehicle_body_so(const RingView& bodies, uint32_t i)
 {
     if (i >= bodies.count) return nullptr;
     uint8_t* rec = bodies.at(i);
-    return rec ? *reinterpret_cast<uint8_t**>(rec + kBodyRecordSo) : nullptr;
+    uint8_t* so = rec && g_body_so ? *reinterpret_cast<uint8_t**>(rec + g_body_so) : nullptr;
+    uint8_t* body = so ? *reinterpret_cast<uint8_t**>(so + kSoBody) : nullptr;
+    return body && *reinterpret_cast<uint8_t**>(body + kBodyUser) == so ? so : nullptr;
 }
 
 bool body_box(const uint8_t* body, Box& b)
@@ -500,13 +519,37 @@ struct Unit {
     uint32_t id = 0;
     uint8_t* entry = nullptr; // loose: the ring entry; vehicle: the vehicle
     std::vector<Part> parts;
-    DWORD since = 0, last_touch = 0, releasing_since = 0;
+    DWORD since = 0, last_touch = 0, releasing_since = 0, rest_since = 0; // rest_since: at rest since (0: moving)
     double moved_m = 0;
     bool support_logged = false;
     bool probing = false;      // vehicle claim in its first kProbeMs: simulated here, nothing sent yet
     bool held_by_host = false; // it fell while probing: going back, never sent
+    bool faded = false;        // handed back through fades (g_fades): no second rebase at the end of releasing
 };
+// Vehicle bodies fading onto the game's stream after a hand-back (update thread): each is the scene object the game posts
+// the samples for, found again every tick by vehicle id and ring index (a freed and reused scene object isn't faded).
+struct Fade {
+    const uint8_t* so = nullptr;
+    uint32_t vehicle = 0, index = 0, start = 0; // start: g_ticks at the hand-back
+    push_fade::Correction c;
+};
+std::vector<Fade> g_fades;
+uint32_t g_ticks = 0; // client pre-steps: the fade's clock, as the game's fade counts ticks of sample time
+uint64_t g_fade_handoffs = 0, g_fade_jumps = 0, g_fade_posts = 0;
+double g_fade_max_m = 0, g_fade_max_rad = 0;
+int g_fade_logs = 0;
+void drop_fade(const uint8_t* so)
+{
+    g_fades.erase(std::remove_if(g_fades.begin(), g_fades.end(), [&](const Fade& f) { return f.so == so; }), g_fades.end());
+}
+const Fade* fade_of(const uint8_t* so)
+{
+    for (const Fade& f : g_fades)
+        if (f.so == so) return &f;
+    return nullptr;
+}
 std::vector<Unit> g_units;                          // update thread (read by the kinematic detour: same thread)
+std::atomic<int> g_units_live{0};                    // g_units.size() as of the last pre-step (read by the physics thread)
 std::map<uint64_t, DWORD> g_blocked;                // unit key -> denied at
 std::map<uint32_t, DWORD> g_host_wheels;            // vehicle id -> last touched, for vehicles that fell while probing
 // Touched but not owned yet: where the replay had each body (a claim needs it still over two touching ticks).
@@ -519,6 +562,7 @@ std::vector<WireState> g_out;          // the newest batch for the host
 uint32_t g_out_seq = 0, g_out_sent_seq = 0;
 std::vector<WireDeny> g_denied_in; // from the host, for the update thread
 DWORD g_host_cap_at = 0;
+bool g_host_vehicles = true; // the host's kPushCap says it follows vehicle claims (push_on_host_cap)
 std::atomic<DWORD> g_client_physics_at{0}; // fresh compatible-host capability, published by pre-step
 // host
 struct Claim {
@@ -537,6 +581,13 @@ struct PeerSeq {
     DWORD at = 0;
 };
 std::map<int, PeerSeq> g_peer_seq; // newest batch number per peer, and when it came
+// Why the host refused claims (30 s counts; the first 3 of each logged with the claim).
+enum HostDeny { kHdTaken, kHdGone, kHdHeld, kHdAway, kHdMine, kHdStatic, kHdLimits, kHdNobody, kHdUntracked, kHdCount };
+const char* const kHostDenyNames[kHdCount] = {"another client's", "not in this world", "held", "away from the host's copy",
+                                              "the host's character touches it", "static", "over the size or body limits",
+                                              "no remote player near it", "remote players not tracked"};
+uint64_t g_h_deny_why[kHdCount] = {};
+int g_h_deny_logs[kHdCount] = {};
 // stats (30 s)
 uint64_t g_taken = 0, g_taken_vehicles = 0, g_released = 0, g_denies_got = 0, g_dropped_kin = 0, g_batches = 0, g_lost = 0,
          g_no_joints = 0, g_held_by_host = 0;
@@ -612,6 +663,15 @@ bool complete_assembly(Unit& u)
         }
     }
     return true;
+}
+
+// 0: not one of this client's units, 1: owned (simulated here), 2: owned but releasing (flags back, going to the host)
+int owned_state(const uint8_t* so)
+{
+    for (const Unit& u : g_units)
+        for (const Part& p : u.parts)
+            if (p.so == so) return u.releasing_since ? 2 : 1;
+    return 0;
 }
 
 bool is_owned_so(const uint8_t* so)
@@ -698,6 +758,7 @@ bool take(uint8_t* scene, Unit u, DWORD now)
         if (p.saved_body_flags & 1) return false; // static: not ours to move
     float zero[3] = {};
     for (Part& p : u.parts) {
+        drop_fade(p.so); // claimed again while fading back: simulated from where it is shown
         unfreeze(scene, p);
         if (p.kind >= kJointPart || (p.kind == 0 && !(p.saved_body_flags & (kFlagDriven | kFlagKinematic)))) continue; // keep native wheel/box velocities
         g_set_lin(scene, p.so, zero);
@@ -737,6 +798,61 @@ bool still_there(const RingView& objects, const RingView& vehicles, const Unit& 
     return true;
 }
 
+bool same_body(const Part& p)
+{
+    return p.so && p.body && *reinterpret_cast<uint8_t* const*>(p.so + kSoBody) == p.body &&
+           *reinterpret_cast<uint8_t* const*>(p.body + kBodyUser) == p.so;
+}
+
+// A unit that changed or went while ours (still_there false; a deny can arrive the same tick): restore what of it is still
+// there, so nothing keeps the unfreeze flags and filters (group | 0x21, mask -1). Forgetting it whole left a chassis
+// dynamic when only a wheel went, and the wheels (joined parts) unfrozen when the chassis was rebuilt. A part counts as
+// still there only when it is reached the way the game reaches it now, as the same body: a loose object through its id's
+// entry, a vehicle body through any vehicle's ring (a split moves it to a new vehicle), a joined body through a joint of
+// a part found so. A pointer kept from before is never posted to on its own: its memory may be freed.
+void restore_surviving(uint8_t* scene, const RingView& objects, const RingView& vehicles, Unit& u)
+{
+    Unit alive;
+    alive.vehicle = u.vehicle, alive.id = u.id, alive.entry = u.entry;
+    auto keep = [&](const uint8_t* so, const uint8_t* body) {
+        for (const Part& p : u.parts) {
+            if ((so && p.so != so) || (body && p.body != body) || !same_body(p)) continue;
+            for (const Part& a : alive.parts)
+                if (a.so == p.so) return;
+            alive.parts.push_back(p);
+            return;
+        }
+    };
+    if (!u.vehicle) {
+        const Part& p = u.parts[0];
+        uint8_t* e = find_entry(objects, u.id);
+        if (e && scene_object_of(e, p.kind) == p.so) keep(p.so, nullptr);
+    } else {
+        for (uint32_t i = 0; i < vehicles.count; i++) {
+            RingView br;
+            uint8_t* v = vehicles.at(i);
+            if (!v || !vehicle_bodies(v, br)) continue;
+            for (uint32_t j = 0; j < br.count; j++)
+                if (uint8_t* so = vehicle_body_so(br, j)) keep(so, nullptr);
+        }
+        for (size_t i = 0; i < alive.parts.size(); i++) { // the joined parts (wheels) still held by what is restored
+            const uint8_t* body = alive.parts[i].body;
+            int n = *reinterpret_cast<const int*>(body + kBodyConstraintCount);
+            auto list = *reinterpret_cast<const uint8_t* const* const*>(body + kBodyConstraints);
+            if (n <= 0 || n > 256 || !list) continue;
+            for (int k = 0; k < n; k++) {
+                const uint8_t* c = list[k];
+                if (!c) continue;
+                auto a = *reinterpret_cast<const uint8_t* const*>(c + kConstraintA);
+                auto b = *reinterpret_cast<const uint8_t* const*>(c + kConstraintB);
+                if (a != body && b != body) continue;
+                if (const uint8_t* other = a == body ? b : a) keep(nullptr, other);
+            }
+        }
+    }
+    if (!alive.parts.empty()) restore_all(scene, alive);
+}
+
 Box unit_box(const Unit& u)
 {
     Box all{}, b;
@@ -761,7 +877,8 @@ void on_touch(uint8_t* scene, Unit cand, DWORD now, bool standing)
         u.last_touch = now;
         if (u.releasing_since) { // touched again while releasing: own it again
             u.releasing_since = 0;
-            for (Part& p : u.parts) unfreeze(scene, p);
+            u.faded = false;
+            for (Part& p : u.parts) drop_fade(p.so), unfreeze(scene, p);
         }
         return;
     }
@@ -931,8 +1048,22 @@ void client_tick(uint8_t* world)
 {
     uint8_t* scene = world + world_scene();
     DWORD now = tick_now();
+    g_ticks++;
     RingView objects, vehicles;
-    if (!ring_at(world + world_ring(), objects, 1000000) || !ring_at(world + world_vehicles(), vehicles, 1000000)) return;
+    if (!ring_at(world + world_ring(), objects, 1000000) || !ring_at(world + world_vehicles(), vehicles, 1000000)) {
+        g_fades.clear(); // can't tell what they belong to
+        return;
+    }
+    // fades: done after push_fade::kTicks, or gone when their vehicle no longer has that scene object at that index
+    for (auto it = g_fades.begin(); it != g_fades.end();) {
+        bool keep = g_ticks - it->start < push_fade::kTicks;
+        if (keep) {
+            uint8_t* v = find_vehicle(vehicles, it->vehicle);
+            RingView b;
+            keep = v && vehicle_bodies(v, b) && vehicle_body_so(b, it->index) == it->so;
+        }
+        it = keep ? std::next(it) : g_fades.erase(it);
+    }
     bool host_ok = g_host_cap_at && now - g_host_cap_at < kHostCapFreshMs;
     // denies from the host: the whole unit goes back
     for (const WireDeny& d : g_denied_in)
@@ -942,6 +1073,7 @@ void client_tick(uint8_t* world)
             if (!hit) continue;
             g_blocked[unit_key(*it)] = now;
             if (still_there(objects, vehicles, *it)) restore_all(scene, *it);
+            else restore_surviving(scene, objects, vehicles, *it); // it changed this tick: what is left goes back
             g_units.erase(it);
             g_denies_got++;
             break;
@@ -999,7 +1131,7 @@ void client_tick(uint8_t* world)
                 on_touch(scene, std::move(u), now, stands_on(b));
             }
         }
-        for (uint32_t i = 0; g_vehicles_on && i < vehicles.count; i++) {
+        for (uint32_t i = 0; g_vehicles_on && g_host_vehicles && i < vehicles.count; i++) {
             uint8_t* v = vehicles.at(i);
             RingView br;
             if (!v || !vehicle_bodies(v, br)) continue;
@@ -1050,15 +1182,9 @@ void client_tick(uint8_t* world)
     for (auto it = g_units.begin(); it != g_units.end();) {
         Unit& u = *it;
         if (!still_there(objects, vehicles, u)) {
-            // A wheel/joint can disappear while the chassis survives. Restore surviving root bodies;
-            // forgetting the assembly must not leave its chassis permanently unfrozen.
-            RingView br;
-            if (u.vehicle && find_vehicle(vehicles, u.id) == u.entry && vehicle_bodies(u.entry, br))
-                for (uint32_t j = 0; j < br.count; j++) {
-                    auto so = vehicle_body_so(br, j);
-                    for (Part& p : u.parts)
-                        if (so == p.so && so && *reinterpret_cast<uint8_t* const*>(so + kSoBody) == p.body) restore(scene, p);
-                }
+            // A wheel can go while the chassis stays, a chassis can be rebuilt while its wheels stay: every part still
+            // there goes back, so nothing stays unfrozen.
+            restore_surviving(scene, objects, vehicles, u);
             it = g_units.erase(it);
             g_lost++;
             continue;
@@ -1131,8 +1257,19 @@ void client_tick(uint8_t* world)
             // native wheels follow the root by joints; a probing or host-held vehicle sends nothing
             if (p.kind < kJointPart && !u.probing && !u.held_by_host) g_out.push_back(s);
         }
-        bool wet = unit_box(u).mn[1] < kReleaseAboveSeaM;
-        if (!u.releasing_since && (wet || now - u.last_touch > (rest ? kReleaseAfterMs : kForceReleaseMs))) {
+        const Box ub = unit_box(u);
+        bool wet = ub.mn[1] < kReleaseAboveSeaM;
+        if (!rest) u.rest_since = 0;
+        else if (!u.rest_since) u.rest_since = now ? now : 1;
+        bool far_away = false;
+        if (nme) {
+            const double dx = (ub.mn[0] + ub.mx[0]) / 2 - (me[low].mn[0] + me[low].mx[0]) / 2;
+            const double dz = (ub.mn[2] + ub.mx[2]) / 2 - (me[low].mn[2] + me[low].mx[2]) / 2;
+            far_away = std::hypot(dx, dz) > kReleaseFarM;
+        }
+        const DWORD untouched = now - u.last_touch;
+        const bool settled = u.rest_since && now - u.rest_since >= kRestHoldMs && untouched > kReleaseAfterMs;
+        if (!u.releasing_since && (wet || settled || (untouched > kReleaseAfterMs && far_away) || untouched > kMovingReleaseMs)) {
             u.releasing_since = now;
             restore_all(scene, u);
         }
@@ -1154,10 +1291,88 @@ void client_tick(uint8_t* world)
 
 // --- host -------------------------------------------------------------------------------------------------------------
 
-void deny(int peer, uint32_t id, uint8_t kind)
+void deny(int peer, uint32_t id, uint8_t kind, HostDeny why)
 {
-    g_deny_out[peer].push_back(WireDeny{id, kind});
+    auto& out = g_deny_out[peer];
+    if (out.size() < 1024) out.push_back(WireDeny{id, kind}); // drained 1000x a second while the peer is in the game
     g_h_denied++;
+    g_h_deny_why[why]++;
+    if (g_h_deny_logs[why] < 3) {
+        g_h_deny_logs[why]++;
+        swlog("object push: host refused peer%d's claim of %s %u part %d (%s)", peer, kind <= 2 ? "object" : "vehicle", id,
+              int(kind), kHostDenyNames[why]);
+    }
+}
+
+// Host: the client's own claim limits (client_tick / on_touch), re-checked on the host's copy: a loose object at most
+// kMaxExtent across; a vehicle with at most kMaxVehicleBodies bodies in its ring, kHostAssemblyMax with every body its
+// joints hold (wheels; a coupled vehicle's bodies count too, as the client refuses those), all of them at most
+// kMaxVehicleExtent across. Both sizes times kHostSizeSlack. out: the unit's box. False when over a limit or unreadable.
+bool host_unit_box(const RingView& objects, const RingView& vehicles, uint32_t id, uint8_t kind, Box& out)
+{
+    std::vector<const uint8_t*> bodies;
+    double limit = kMaxExtent * kHostSizeSlack;
+    if (kind <= 2) {
+        uint8_t* e = find_entry(objects, id);
+        uint8_t* so = e ? scene_object_of(e, kind) : nullptr;
+        if (!so) return false;
+        bodies.push_back(*reinterpret_cast<uint8_t* const*>(so + kSoBody));
+    } else {
+        limit = kMaxVehicleExtent * kHostSizeSlack;
+        uint8_t* v = find_vehicle(vehicles, id);
+        RingView br;
+        if (!v || !vehicle_bodies(v, br) || br.count > uint32_t(kMaxVehicleBodies)) return false;
+        for (uint32_t j = 0; j < br.count; j++) {
+            uint8_t* so = vehicle_body_so(br, j);
+            if (!so) return false;
+            bodies.push_back(*reinterpret_cast<uint8_t* const*>(so + kSoBody));
+        }
+        for (size_t i = 0; i < bodies.size(); i++) { // through the joints, as complete_assembly follows them
+            const uint8_t* body = bodies[i];
+            int n = *reinterpret_cast<const int*>(body + kBodyConstraintCount);
+            auto list = *reinterpret_cast<const uint8_t* const* const*>(body + kBodyConstraints);
+            if (n < 0 || n > 256 || (n && !list)) return false;
+            for (int k = 0; k < n; k++) {
+                const uint8_t* c = list[k];
+                if (!c) return false;
+                auto a = *reinterpret_cast<const uint8_t* const*>(c + kConstraintA);
+                auto b = *reinterpret_cast<const uint8_t* const*>(c + kConstraintB);
+                if (a != body && b != body) return false;
+                const uint8_t* other = a == body ? b : a;
+                if (!other) return false;
+                if (std::find(bodies.begin(), bodies.end(), other) != bodies.end()) continue;
+                if (bodies.size() >= size_t(kHostAssemblyMax)) return false;
+                bodies.push_back(other);
+            }
+        }
+    }
+    for (size_t i = 0; i < bodies.size(); i++) {
+        Box b;
+        if (!bodies[i] || !body_box(bodies[i], b) || !box_ok(b, limit)) return false;
+        grow(out, b, i == 0);
+    }
+    return box_ok(out, limit);
+}
+
+// Distance from p to the box (0 inside it); horizontal: across x / z only.
+double box_distance(const Box& b, const double p[3], bool horizontal)
+{
+    double s = 0;
+    for (int i = 0; i < 3; i++) {
+        if (horizontal && i == 1) continue;
+        double d = p[i] < b.mn[i] ? b.mn[i] - p[i] : p[i] > b.mx[i] ? p[i] - b.mx[i] : 0;
+        s += d * d;
+    }
+    return std::sqrt(s);
+}
+
+// A remote player's character within m of the box. The host can't tell which character is the claiming peer's (its peers
+// are Steam connections, the characters the game's), so any remote player's counts.
+bool remote_near(const Box& b, const double rc[][3], int n, double m, bool horizontal)
+{
+    for (int j = 0; j < n; j++)
+        if (box_distance(b, rc[j], horizontal) <= m) return true;
+    return false;
 }
 
 // The host's scene object for a claimed part.
@@ -1213,15 +1428,33 @@ void host_tick(uint8_t* world)
     const uint8_t* me_ch = local_character();
     Box me[3];
     int nme = me_ch ? character_boxes(me_ch, me) : 0;
+    // where the remote players' characters are (remote_push.cpp: placed in the last 500 ms)
+    static double rc[kMaxRemote][3];
+    int nrc = remote_character_positions(rc, kMaxRemote);
+    bool tracked = remote_characters_tracked();
+    std::map<uint32_t, std::pair<bool, Box>> vehicle_limits; // this tick's host_unit_box per vehicle (its parts share it)
     for (auto it = g_claims.begin(); it != g_claims.end();) {
         Claim& c = it->second;
+        auto refuse_claim = [&](HostDeny why) {
+            deny(c.peer, c.s.id, c.s.kind, why);
+            it = g_claims.erase(it);
+        };
         uint8_t* so = host_part(objects, vehicles, c.s.id, c.s.kind);
         uint8_t* body = so ? *reinterpret_cast<uint8_t**>(so + kSoBody) : nullptr;
         if (c.s.kind==0 && held_movable(find_entry(objects,c.s.id))) {
-            deny(c.peer,c.s.id,c.s.kind);it=g_claims.erase(it);continue;
+            refuse_claim(kHdHeld);
+            continue;
         }
-        if (!body || now - c.at > kClaimStaleMs) {
+        if (!body) {
+            refuse_claim(kHdGone);
+            continue;
+        }
+        if (now - c.at > kClaimStaleMs) {
             it = g_claims.erase(it);
+            continue;
+        }
+        if (!tracked) { // the claims can't be checked against the remote players: none is followed (push_follows_claims)
+            refuse_claim(kHdUntracked);
             continue;
         }
         double cur_p[3];
@@ -1238,9 +1471,29 @@ void host_tick(uint8_t* world)
             for (int j = 0; j < nme && !mine; j++) mine = boxes_touch(me[j], b, kTouchMargin);
         int flags = *reinterpret_cast<const volatile int*>(body + kBodyFlags);
         if (dist > (c.steering ? kLostM : kFirstClaimM) || mine || (flags & 1)) {
-            deny(c.peer, c.s.id, c.s.kind);
-            it = g_claims.erase(it);
+            refuse_claim(dist > (c.steering ? kLostM : kFirstClaimM) ? kHdAway : mine ? kHdMine : kHdStatic);
             continue;
+        }
+        if (!c.steering) { // the client's own claim rules, on the host's copy
+            Box ub{};
+            bool ok;
+            if (c.s.kind <= 2) {
+                ok = host_unit_box(objects, vehicles, c.s.id, c.s.kind, ub);
+            } else {
+                auto [lim, fresh] = vehicle_limits.try_emplace(c.s.id);
+                if (fresh) lim->second.first = host_unit_box(objects, vehicles, c.s.id, c.s.kind, lim->second.second);
+                ok = lim->second.first, ub = lim->second.second;
+            }
+            if (!ok || !remote_near(ub, rc, nrc, kClaimNearM, false)) {
+                refuse_claim(ok ? kHdNobody : kHdLimits);
+                continue;
+            }
+        } else if (nrc) { // still near a remote player (none placed at all, e.g. a host hitch: not judged this tick)
+            Box at{{cur_p[0], cur_p[1], cur_p[2]}, {cur_p[0], cur_p[1], cur_p[2]}};
+            if (!remote_near(at, rc, nrc, kKeepNearM, true)) {
+                refuse_claim(kHdNobody);
+                continue;
+            }
         }
         if (!c.steering) {
             c.steering = true;
@@ -1268,9 +1521,8 @@ void host_tick(uint8_t* world)
         ++it;
     }
 
-    // push watch and authoritative box snapshots near remote players
-    double rc[16][3];
-    int nrc = remote_character_positions(rc, 16);
+    // push watch and authoritative box snapshots near remote players (the first 16, as before)
+    nrc = std::min(nrc, 16);
     collect_host_boxes(objects,rc,nrc,now);
     apply_vehicle_forces(scene,vehicles,rc,nrc,now);
     apply_vehicle_push2(scene,vehicles,rc,nrc,now);
@@ -1310,7 +1562,18 @@ void maybe_log_stats()
               static_cast<unsigned long long>(g_h_claims), static_cast<unsigned long long>(g_h_batches),
               static_cast<unsigned long long>(g_h_steer), g_h_max_err, static_cast<unsigned long long>(g_h_done),
               static_cast<unsigned long long>(g_h_denied), static_cast<unsigned long long>(g_watch_lines));
-    if (!host && (g_taken || g_taken_vehicles || g_released || g_denies_got || g_lost || g_no_joints || g_held_by_host))
+    if (host && g_h_denied) {
+        char why[400];
+        int used = 0;
+        why[0] = 0;
+        for (int i = 0; i < kHdCount; i++)
+            if (g_h_deny_why[i] && used < int(sizeof why))
+                used += snprintf(why + used, sizeof why - size_t(used), "%s%s %llu", used ? ", " : "", kHostDenyNames[i],
+                                 static_cast<unsigned long long>(g_h_deny_why[i]));
+        swlog("object push 30s (host): denied because: %s", why);
+    }
+    memset(g_h_deny_why, 0, sizeof g_h_deny_why);
+    if (!host && (g_taken ||g_taken_vehicles || g_released || g_denies_got || g_lost || g_no_joints || g_held_by_host))
         swlog("object push 30s (client): %llu objects and %llu vehicles claimed, %llu handed back (farthest moved %.2f m), "
               "%llu denied by the host, %llu removed while ours, %llu vehicles skipped without joints, %llu on the host's "
               "wheels (pushed through the host), %llu host targets dropped, %llu batches sent; %zu owned now",
@@ -1319,6 +1582,14 @@ void maybe_log_stats()
               static_cast<unsigned long long>(g_lost), static_cast<unsigned long long>(g_no_joints),
               static_cast<unsigned long long>(g_held_by_host),
               static_cast<unsigned long long>(g_dropped_kin), static_cast<unsigned long long>(g_batches), g_units.size());
+    if (!host && (g_fade_handoffs || g_fade_jumps))
+        swlog("object push 30s (client): %llu vehicle hand-backs through the game's %u-tick fade (largest correction %.3f m / "
+              "%.3f rad, %llu faded poses posted), %llu with a jump instead (a body over %.1f m / %.2f rad from its stream)",
+              static_cast<unsigned long long>(g_fade_handoffs), push_fade::kTicks, g_fade_max_m, g_fade_max_rad,
+              static_cast<unsigned long long>(g_fade_posts), static_cast<unsigned long long>(g_fade_jumps), kFadeMaxM,
+              kFadeMaxRad);
+    g_fade_handoffs = g_fade_jumps = g_fade_posts = 0;
+    g_fade_max_m = g_fade_max_rad = 0;
     if (!host) {
         char why[400];
         int used = 0;
@@ -1351,6 +1622,13 @@ void maybe_log_stats()
               host?"host":"client",(unsigned long long)g_push2_samples,(unsigned long long)g_push2_packets,
               (unsigned long long)g_push2_applied,(unsigned long long)g_push2_landings,(unsigned long long)g_push2_rejected,
               g_push2_max_push,g_push2_max_support,g_push2_max_land);
+    if(g_push2_reacted || g_self_pushes_dropped || g_aboard_pushes_dropped)
+        swlog("large vehicle push 30s (%s): %llu steps pushed back on the body the character stood on, %llu pushes on the "
+              "vehicle it stood on not sent, %llu pushes by a player aboard the pushed vehicle dropped (a push inside what "
+              "carries you moves nothing)",
+              host?"host":"client",(unsigned long long)g_push2_reacted,(unsigned long long)g_self_pushes_dropped,
+              (unsigned long long)g_aboard_pushes_dropped);
+    g_push2_reacted=g_self_pushes_dropped=g_aboard_pushes_dropped=0;
     g_push2_samples=g_push2_packets=g_push2_applied=g_push2_landings=g_push2_rejected=0;
     g_push2_max_push=g_push2_max_support=g_push2_max_land=0;
     g_force_samples=g_force_packets=g_force_applied=g_force_rejected=0;g_force_max_n=0;
@@ -1374,32 +1652,61 @@ void tick_safe(uint8_t* world)
     }
 }
 
-void __fastcall pre_step_detour(uint8_t* world, uint32_t tick)
+void pre_step(uint8_t* world)
 {
     g_update_thread = GetCurrentThreadId();
     if (world) {
         std::lock_guard lock(g_mu);
         tick_safe(world);
+        g_units_live.store(int(g_units.size()), std::memory_order_release);
         DWORD now = tick_now();
         g_client_physics_at.store(g_on && g_is_host && !*g_is_host && g_host_cap_at &&
                                  now - g_host_cap_at < kHostCapFreshMs ? now : 0, std::memory_order_release);
         maybe_log_stats();
     }
+}
+
+void __fastcall pre_step_detour(uint8_t* world, uint32_t tick)
+{
+    pre_step(world);
     g_orig_pre(world, tick);
+}
+
+// The pre-step from game 1.15.28 on (simulate: cvtsi2sd xmm1, [session + tick]; the tick it samples the pose buffers at).
+void __fastcall pre_step_detour_d(uint8_t* world, double tick)
+{
+    pre_step(world);
+    g_orig_pre_d(world, tick);
 }
 
 void __fastcall post_kinematic_detour(uint8_t* scene, uint8_t* so, const double* transform)
 {
     // The pre-step's replays run on the update thread right after client_tick, the only place g_units changes, so no
     // lock there (the network thread never touches g_units). Posts from any other thread pass untouched.
-    if (so && !*g_is_host && GetCurrentThreadId() == g_update_thread && is_owned_so(so)) {
-        for(auto& u:g_units)for(auto& p:u.parts)if(p.so==so) {
-            bool valid=true;for(int i=0;i<16;i++)valid=valid && std::isfinite(transform[i]);
-            if(valid){memcpy(p.replay,transform,sizeof p.replay);p.replay_valid=true;}
+    if (so && !*g_is_host && GetCurrentThreadId() == g_update_thread) {
+        const int state = owned_state(so);
+        bool valid = true;
+        for (int i = 0; i < 16; i++) valid = valid && std::isfinite(transform[i]);
+        if (state && valid)
+            for (auto& u : g_units)
+                for (auto& p : u.parts)
+                    if (p.so == so) memcpy(p.replay, transform, sizeof p.replay), p.replay_valid = true;
+        // A vehicle handed back (releasing, or released): the game's sample with what is left of the hand-back's
+        // correction, so the body slides onto the stream over the game's 100-tick fade.
+        if (state != 1 && valid)
+            if (const Fade* f = fade_of(so); f && g_ticks - f->start < push_fade::kTicks) {
+                double out[16];
+                push_fade::apply(f->c, transform, push_fade::remaining(g_ticks - f->start), out);
+                g_fade_posts++;
+                g_orig_kin(scene, so, out);
+                logic_trace_scene(reinterpret_cast<uintptr_t>(so), out, false);
+                return;
+            }
+        if (state) {
+            g_dropped_kin++;
+            logic_trace_scene(reinterpret_cast<uintptr_t>(so), transform, true);
+            return;
         }
-        g_dropped_kin++;
-        logic_trace_scene(reinterpret_cast<uintptr_t>(so),transform,true);
-        return;
     }
     g_orig_kin(scene, so, transform);
     logic_trace_scene(reinterpret_cast<uintptr_t>(so),transform,false);
@@ -1429,6 +1736,12 @@ bool install()
         swlog("object push: off in settings.ini");
         return true;
     }
+    g_body_so = game_field("body", 0x718); // kBodyRecordSo
+    if (!g_body_so) {
+        if (g_vehicles_on) swlog("object push: vehicles off (the vehicle body's scene object can't be placed on this build)");
+        g_vehicles_on = false;
+    }
+    g_fade_handoff = game_build() >= kGameBuild_1_15_28;
     g_world_scene = game_field("world", 0x64c8);
     g_world_ring = game_field("world", 0x6390);
     g_world_vehicles = game_field("world", 0x4ca8);
@@ -1440,19 +1753,32 @@ bool install()
     g_set_ang = game_ptr<SetVec_t>(kSetAngularVelocity);
     g_large_push_on=GetPrivateProfileIntW(L"push",L"large_vehicles",1,settings_ini())!=0;
     g_add_force=game_ptr<AddForce_t>(0x1401a7470);
-    if(!g_add_force)g_large_push_on=false;
+    if(!g_add_force || !g_body_so)g_large_push_on=false;
     if (!g_is_host || !g_set_flags || !g_set_masks || !g_set_lin || !g_set_ang) {
         g_on = false;
         return false;
     }
+    // Every hook target first: hooking some and then failing would leave those hooks running without the rest.
+    for (uintptr_t a : {kPostTransform, kPostKinematic, kPreStep}) {
+        if (!game_live_if_mapped(a)) {
+            game_live(a); // logs the address and counts the miss
+            g_on = false;
+            return false;
+        }
+    }
     if (!hook_game(kPostTransform, reinterpret_cast<void*>(&post_transform_detour), reinterpret_cast<void**>(&g_orig_transform)) ||
         !hook_game(kPostKinematic, reinterpret_cast<void*>(&post_kinematic_detour), reinterpret_cast<void**>(&g_orig_kin)) ||
-        !hook_game(kPreStep, reinterpret_cast<void*>(&pre_step_detour), reinterpret_cast<void**>(&g_orig_pre))) {
+        !(game_build() >= kGameBuild_1_15_28
+              ? hook_game(kPreStep, reinterpret_cast<void*>(&pre_step_detour_d), reinterpret_cast<void**>(&g_orig_pre_d))
+              : hook_game(kPreStep, reinterpret_cast<void*>(&pre_step_detour), reinterpret_cast<void**>(&g_orig_pre)))) {
         g_on = false;
         return false;
     }
     swlog("object push: on (a client pushes movable boxes, loose objects%s it touches itself, the host follows; \"object push 30s\" lines)",
           g_vehicles_on ? " and small vehicles" : "");
+    if (g_vehicles_on)
+        swlog("object push: vehicle body scene object at record +0x%zx; %s", g_body_so,
+              g_fade_handoff ? "a vehicle handed back fades onto the game's pose stream (100 ticks)" : "handed back with a jump onto the host's targets");
     return true;
 }
 
@@ -1466,10 +1792,20 @@ bool push_enabled() { return g_on; }
 
 bool push_hosting() { return g_on && g_is_host && *g_is_host; }
 
-void push_on_host_cap()
+// The host says it follows pushed objects (kPushCap) only while it can check claims against where the remote players
+// are; without that host_tick refuses every claim, so clients shouldn't make them.
+bool push_follows_claims() { return push_hosting() && remote_characters_tracked(); }
+
+// The host's kPushCap: a host that doesn't follow vehicles (they're off there: in its settings, or its game build's
+// vehicle body can't be placed, as on a dedicated server whose loader has no server data for that field) would refuse
+// every vehicle claim, and each refusal hands the vehicle back: so this client claims none from it.
+uint16_t push_cap_flags() { return kPushCapFlags | (g_on && g_vehicles_on ? kPushCapVehicles : 0); }
+
+void push_on_host_cap(uint16_t flags)
 {
     std::lock_guard lock(g_mu);
     g_host_cap_at = tick_now();
+    g_host_vehicles = flags & kPushCapFlags ? (flags & kPushCapVehicles) != 0 : game_build() < kGameBuild_1_15_28;
 }
 
 uint32_t push_client_payload(uint8_t* out, uint32_t cap)
@@ -1499,7 +1835,7 @@ void push_on_states(int peer, const uint8_t* data, uint32_t size)
         uint64_t key = key_of(s.id, s.kind);
         auto it = g_claims.find(key);
         if (it != g_claims.end() && it->second.peer != peer && now - it->second.at <= kClaimStaleMs) {
-            deny(peer, s.id, s.kind); // someone else has it
+            deny(peer, s.id, s.kind, kHdTaken); // someone else has it
             continue;
         }
         if ((it == g_claims.end() || it->second.peer != peer) && (s.flags & kStateReleasing)) continue; // handed back already
@@ -1528,7 +1864,7 @@ uint32_t push_take_denies(int peer, uint8_t* out, uint32_t cap)
 void push_on_denies(const uint8_t* data, uint32_t size)
 {
     std::lock_guard lock(g_mu);
-    for (uint32_t off = 0; off + sizeof(WireDeny) <= size; off += sizeof(WireDeny)) {
+    for (uint32_t off = 0; off + sizeof(WireDeny) <= size && g_denied_in.size() < 4096; off += sizeof(WireDeny)) {
         WireDeny d;
         memcpy(&d, data + off, sizeof d);
         g_denied_in.push_back(d);
@@ -1537,6 +1873,9 @@ void push_on_denies(const uint8_t* data, uint32_t size)
 
 // Physics Fixes: the native client task hard-codes a 60 Hz step, regardless of the host's rate.
 // A walking client that simulates pushable props needs host-like collision substeps.
+// Units this client simulates itself right now (touch_census.cpp: finer physics steps only then).
+int push_units_live() { return g_units_live.load(std::memory_order_acquire); }
+
 extern "C" __declspec(dllexport) int __cdecl swml_client_push_ready() {
     DWORD at = g_client_physics_at.load(std::memory_order_acquire);
     return at && tick_now() - at < 1000;

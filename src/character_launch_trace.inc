@@ -8,6 +8,7 @@ unsigned g_launch_head=0,g_launch_count=0;
 uint64_t g_launch_tick=0;
 DWORD g_launch_logged=0;
 bool g_launch_trace=true,g_launch_pending=false;
+size_t g_char_held=0,g_char_yaw=0,g_char_pitch=0; // game_field("character", ...) at install; 0: trace off
 void launch_read_bodies(const uint8_t* ch,LaunchBody out[3]) {
     for(int j=0;j<3;j++) {
         auto so=rd<const uint8_t*>(ch,kCharBodies[j]);auto b=so?rd<const uint8_t*>(so,kSceneRigid):nullptr;
@@ -17,12 +18,12 @@ void launch_read_bodies(const uint8_t* ch,LaunchBody out[3]) {
 }
 void launch_begin(const uint8_t* world,double elapsed,double fixed) {
     g_launch_pending=false;
-    if(!g_launch_trace || !world || !g_is_host || *g_is_host)return;
+    if(!g_launch_trace || !g_char_yaw || !world || !g_is_host || *g_is_host)return;
     const void* own=nullptr;double pos[3];
     if(!local_player_pos(pos,&own) || !own || rd<const void*>(own,kCharSeat)) {g_launch_count=0;return;}
     auto ch=static_cast<const uint8_t*>(own);auto& f=g_launch_frames[g_launch_head];f={};
-    f.tick=++g_launch_tick;f.at=GetTickCount();f.ch=ch;f.held=rd<const void*>(ch,0x2110);
-    f.yaw=rd<float>(ch,0x2400);f.pitch=rd<float>(ch,0x2404);f.elapsed=elapsed;f.fixed=fixed;
+    f.tick=++g_launch_tick;f.at=GetTickCount();f.ch=ch;f.held=rd<const void*>(ch,g_char_held);
+    f.yaw=rd<float>(ch,g_char_yaw);f.pitch=rd<float>(ch,g_char_pitch);f.elapsed=elapsed;f.fixed=fixed;
     launch_read_bodies(ch,f.pre);g_launch_pending=true;
 }
 double launch_speed(const double v[3]) {return std::hypot(v[0],v[1],v[2]);}

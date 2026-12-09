@@ -20,7 +20,9 @@ namespace {
 
 constexpr uintptr_t kCatchUp = 0x1408686c0, kApply = 0x14085aeb0, kSimulate = 0x14073f890, kHostTick = 0x140865be0,
                     kRequests = 0x140851630, kJoins = 0x14084d610, kIsHost = 0x140ceb6ff;
-constexpr uint32_t kQueueCount = 0xce300, kLoadedSent = 0xce384, kTickNo = 0x33c;
+constexpr uint32_t kQueueCount = 0xce300, kLoadedSent = 0xce384;
+size_t g_queue_count = 0, g_loaded_sent = 0;
+constexpr uint32_t kTickNo = 0x33c;
 constexpr uint32_t kCaughtUpTicks = 14;
 constexpr double kJoinGiveUpMs = 180000;
 
@@ -218,6 +220,19 @@ void flush(bool host)
     double span = t - g_win_start;
     if (span < 5000) return;
     double s = span / 1000.0;
+    if (host && !g_host_tick.v.empty() && s <= 30) {
+        // For addon scripts (getWorldTickRate), with or without players; the log line below only with them. A longer
+        // window is time the world wasn't ticking at all (menus, loading, a paused server): its seconds_ago says so.
+        AddonTickRate r;
+        r.ticks_per_second = g_host_tick.v.size() / s;
+        r.tick_ms_avg = g_host_tick.avg();
+        r.tick_ms_p95 = g_host_tick.p95();
+        r.tick_ms_max = g_host_tick.max;
+        r.window_seconds = s;
+        r.host_tick = g_tick_no;
+        r.at_ms = GetTickCount64();
+        addon_publish_tick_rate(r);
+    }
     if (host && !g_host_tick.v.empty() && g_last_request && GetTickCount() - g_last_request < 60000) {
         swlog("mp host 5s: host tick %d, %.1f ticks/s | per tick avg/p95/max ms: tick%s =%s%s%s | requests %.0f ms/s, joins %.0f ms/s",
               g_tick_no, g_host_tick.v.size() / s, g_host_tick.text("").c_str(), g_simulate.text("simulate").c_str(),
@@ -241,8 +256,8 @@ void flush(bool host)
 
 void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
 {
-    uint8_t loaded_before = *reinterpret_cast<const uint8_t*>(g + kLoadedSent);
-    uint32_t before = *reinterpret_cast<const uint32_t*>(g + kQueueCount);
+    uint8_t loaded_before = *reinterpret_cast<const uint8_t*>(g + g_loaded_sent);
+    uint32_t before = *reinterpret_cast<const uint32_t*>(g + g_queue_count);
     uint64_t ticks_before;
     {
         std::lock_guard lock(g_mu);
@@ -252,7 +267,7 @@ void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
     double t0 = now_ms();
     o_catchup(g, a2, a3, a4, a5);
     double ms = now_ms() - t0;
-    uint32_t after = *reinterpret_cast<const uint32_t*>(g + kQueueCount);
+    uint32_t after = *reinterpret_cast<const uint32_t*>(g + g_queue_count);
     int tick = a4 ? *reinterpret_cast<const int*>(a4 + kTickNo) : 0;
     std::lock_guard lock(g_mu);
     uint32_t ran = uint32_t(g_ticks - ticks_before);
@@ -268,7 +283,7 @@ void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
     g_q_max = std::max(g_q_max, std::max(before, after));
     g_q_now = after;
     bool render = g_update_tid && GetCurrentThreadId() != g_update_tid;
-    if (!loaded_before && *reinterpret_cast<const uint8_t*>(g + kLoadedSent)) {
+    if (!loaded_before && *reinterpret_cast<const uint8_t*>(g + g_loaded_sent)) {
         g_join = Join{};
         g_join.on = true;
         g_join.t0 = t0;
@@ -388,15 +403,31 @@ bool install()
     g_stall_ms = std::clamp(int(GetPrivateProfileIntW(L"mp", L"stall_ms", 250, ini)), 20, 10000);
     g_behind_ticks = std::clamp(int(GetPrivateProfileIntW(L"mp", L"behind_ticks", 30, ini)), 15, 100000);
     QueryPerformanceFrequency(&g_freq);
+    const bool server = dedicated_server();
+    if (!server) {
+        g_queue_count = game_field("game", kQueueCount);
+        g_loaded_sent = game_field("game", kLoadedSent);
+        if (!g_queue_count || !g_loaded_sent) return false;
+    }
+    // Every address first: a part that hooked some and then failed would leave those hooks running without the rest.
+    for (uintptr_t a : {kCatchUp, kApply, kSimulate, kHostTick, kRequests, kJoins, kIsHost}) {
+        if (server && (a == kCatchUp || a == kApply)) continue;
+        if (!(a == kIsHost ? game_live_if_mapped(a) : game_live_wrap(a))) {
+            game_live(a); // logs the address and counts the miss
+            swlog("mp watch: off (a game function it times isn't mapped on this build)");
+            return false;
+        }
+    }
     g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
     swml()->on_loop(swml_self(), &on_begin, nullptr, nullptr, nullptr);
-    bool ok = hook_game(kCatchUp, reinterpret_cast<void*>(&catchup_detour), reinterpret_cast<void**>(&o_catchup)) &&
-              hook_game(kApply, reinterpret_cast<void*>(&apply_detour), reinterpret_cast<void**>(&o_apply)) &&
-              hook_game(kSimulate, reinterpret_cast<void*>(&simulate_detour), reinterpret_cast<void**>(&o_simulate)) &&
-              hook_game(kHostTick, reinterpret_cast<void*>(&host_tick_detour), reinterpret_cast<void**>(&o_host_tick)) &&
-              hook_game(kRequests, reinterpret_cast<void*>(&requests_detour), reinterpret_cast<void**>(&o_requests)) &&
-              hook_game(kJoins, reinterpret_cast<void*>(&joins_detour), reinterpret_cast<void**>(&o_joins));
+    bool ok = (server || (hook_game_wrap(kCatchUp, reinterpret_cast<void*>(&catchup_detour), reinterpret_cast<void**>(&o_catchup)) &&
+              hook_game_wrap(kApply, reinterpret_cast<void*>(&apply_detour), reinterpret_cast<void**>(&o_apply)))) &&
+              hook_game_wrap(kSimulate, reinterpret_cast<void*>(&simulate_detour), reinterpret_cast<void**>(&o_simulate)) &&
+              hook_game_wrap(kHostTick, reinterpret_cast<void*>(&host_tick_detour), reinterpret_cast<void**>(&o_host_tick)) &&
+              hook_game_wrap(kRequests, reinterpret_cast<void*>(&requests_detour), reinterpret_cast<void**>(&o_requests)) &&
+              hook_game_wrap(kJoins, reinterpret_cast<void*>(&joins_detour), reinterpret_cast<void**>(&o_joins));
     swlog("mp watch: %s (\"mp host 5s\" / \"mp client 5s\" timing lines, \"mp stall\" over %.0f ms)", ok ? "on" : "FAILED", g_stall_ms);
+    addon_set_tick_rate_available(ok);
     return ok;
 }
 

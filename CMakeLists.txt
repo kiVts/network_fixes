@@ -19,8 +19,12 @@ FetchContent_MakeAvailable(libdeflate)
 swml_add_mod(network_fixes SOURCES
   src/setup.cpp
   src/steamnet.cpp
+  src/fast_world.cpp
   src/netpath.cpp
   src/playout.cpp
+  src/loop_spin.cpp
+  src/vehicle_arrival.cpp
+  src/ride_through.cpp
   src/redundancy.cpp
   src/forecast_measure.cpp
   src/pacing.cpp
@@ -36,11 +40,17 @@ swml_add_mod(network_fixes SOURCES
   src/local_first.cpp
   src/tick_bytes.cpp
   src/object_push.cpp
+  src/conn_rows.cpp
   src/env_sync.cpp
   src/editor_background.cpp
   src/touch_census.cpp
   src/aim_trace.cpp
   src/logic_trace.cpp
+  src/ghost_chunks.cpp
+  src/addon_api.cpp
+  src/server_timer.cpp
+  src/host_guard.cpp
+  src/read_limits.cpp
 )
 target_include_directories(network_fixes PRIVATE src)
 target_compile_definitions(network_fixes PRIVATE SWML_NET_FIXES=1 SWML_NET_DIAG=0)

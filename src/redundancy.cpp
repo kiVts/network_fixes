@@ -1,6 +1,7 @@
 
 #include "log.h"
 #include "net_shared.h"
+#include "ride_through.h"
 #include "sdk.h"
 #include "network_wire.h"
 
@@ -37,7 +38,12 @@ constexpr uint8_t kEnvState = 14, kEnvCap = 15;
 // Large vehicle push, second form (vehicle_push2.h): a host that takes it says so with kPushCap2 next to kPushCap; its
 // clients then send kPushForce2 instead of kPushForce. Older peers ignore both.
 constexpr uint8_t kPushCap2 = 16, kPushForce2 = 17;
-constexpr DWORD kEnvStateEveryMs = 500, kEnvCapEveryMs = 1000, kEnvFreshMs = 3000;
+// Ride-through (ride_through.cpp): a client that plays a host gap on borrow says so once a second (kRideCap, empty); the
+// host answers once a second with kRideHost (1 byte: bit 0 = it makes up its stalls now, i.e. every player in the game
+// rides through). Players still loading (no backlog report yet) don't count; a player without this mod always does.
+constexpr uint8_t kRideCap = 18, kRideHost = 19;
+constexpr DWORD kRideEveryMs = 1000, kRideFreshMs = 3000;
+constexpr DWORD kEnvStateEveryMs = 500, kEnvCapEveryMs = 1000, kEnvFreshMs = 3000, kEnvMemberMs = 60000;
 constexpr DWORD kPushCapEveryMs = 1000, kPushFreshMs = 3000;
 constexpr int kSendReliable = 8;
 constexpr DWORD kBacklogEveryMs = 250;
@@ -97,7 +103,8 @@ struct Peer {
     bool manifest_sent = false;          // our mod manifest, once per session (cleared with a new epoch)
     int index = 0;                       // "peerN" in the log (order of first contact)
     int hellos_sent = 0;
-    DWORD last_hello = 0, last_send = 0;
+    DWORD last_hello = 0;
+    std::atomic<DWORD> last_send{0}; // the game's last channel-0 send to it (network thread; in_session reads it anywhere)
     LONGLONG last_copy_qpc = 0;
     std::atomic<uint64_t> copies_out{0}, copies_skipped{0};
     uint32_t epoch = 1;
@@ -131,9 +138,11 @@ struct Peer {
     std::atomic<DWORD> lod_cap_at{0};
     // shared sea state: when this peer last said it has it (kEnvCap); network thread only
     DWORD env_cap_at = 0;
+    bool env_tornado = true; // ... and that it can follow the tornado fix (kEnvCap's byte; a header-only one: as before)
     // object push: when this peer (the host) last said it follows pushed objects (kPushCap); network thread only
     DWORD push_cap_at = 0;
     DWORD push_cap2_at = 0; // ... and that it takes the second form of large vehicle pushes
+    DWORD ride_cap_at = 0;  // ride-through: when this peer last said it rides through (kRideCap); network thread only
     DWORD sdk_cap_at = 0, sdk_cap_sent = 0;
     uint32_t sdk_remote_epoch = 0;
     bool sdk_registered = false;
@@ -141,6 +150,13 @@ struct Peer {
 };
 DWORD g_last_backlog_report = 0;
 std::atomic<bool> g_manifest_due{true}; // a peer may be waiting for our manifest (set on confirmation / new epoch)
+
+constexpr DWORD kSessionFreshMs = 5000;
+bool in_session(const Peer& p, DWORD now)
+{
+    const DWORD at = p.last_send.load(std::memory_order_relaxed);
+    return at && now - at <= kSessionFreshMs;
+}
 
 std::mutex g_peers_mu; // the map itself (the status thread iterates it)
 std::map<Key, Peer*> g_peers;
@@ -432,7 +448,7 @@ void lod_poll(void* self, Send_t send)
     if (now - g_lod_cap_sent >= kLodCapEveryMs) {
         g_lod_cap_sent = now;
         for (auto& [k, p] : g_peers) {
-            if (!p->confirmed) continue;
+            if (!p->confirmed || !in_session(*p, now)) continue;
             Header h{kMagic, kVersion, kLodCap, 0, p->epoch};
             send(self, p->identity, &h, sizeof(h), kSendUnreliableNoNagle, kChannel);
         }
@@ -444,7 +460,7 @@ void lod_poll(void* self, Send_t send)
     if (!n) return; // not the host, or nothing to send
     for (auto& [k, p] : g_peers) {
         DWORD at = p->lod_cap_at.load(std::memory_order_relaxed);
-        if (!p->confirmed || !at || now - at > kLodFreshMs) continue;
+        if (!p->confirmed || !in_session(*p, now) || !at || now - at > kLodFreshMs) continue;
         Header h{kMagic, kVersion, kLodSet, 0, p->epoch};
         memcpy(buf, &h, sizeof(h));
         send(self, p->identity, buf, uint32_t(sizeof(Header) + n), kSendUnreliableNoNagle, kChannel);
@@ -465,8 +481,8 @@ void env_poll(void* self, Send_t send)
     if (env_hosting()) {
         bool all = true;
         for (auto& [k, p] : g_peers) {
-            if (!p->last_send || now - p->last_send > kEnvFreshMs) continue; // not in this session
-            if (!p->confirmed || !p->env_cap_at || now - p->env_cap_at > kEnvFreshMs) all = false;
+            if (!p->last_send || now - p->last_send > kEnvMemberMs) continue; // not in this session
+            if (!p->confirmed || !p->env_cap_at || now - p->env_cap_at > kEnvFreshMs || !p->env_tornado) all = false;
         }
         env_set_peers_capable(all);
         if (now - g_env_sent < kEnvStateEveryMs) return;
@@ -475,7 +491,7 @@ void env_poll(void* self, Send_t send)
         uint32_t n = env_host_payload(buf + sizeof(Header), 12);
         if (!n) return;
         for (auto& [k, p] : g_peers) {
-            if (!p->confirmed || !p->env_cap_at || now - p->env_cap_at > kEnvFreshMs) continue;
+            if (!p->confirmed || !in_session(*p, now) || !p->env_cap_at || now - p->env_cap_at > kEnvFreshMs) continue;
             Header h{kMagic, kVersion, kEnvState, 0, p->epoch};
             memcpy(buf, &h, sizeof(h));
             send(self, p->identity, buf, uint32_t(sizeof(Header) + n), kSendUnreliableNoNagle, kChannel);
@@ -484,9 +500,60 @@ void env_poll(void* self, Send_t send)
     }
     if (now - g_env_cap_sent < kEnvCapEveryMs) return;
     g_env_cap_sent = now;
+    // + 1 byte: can this PC follow the host's tornado fix (older hosts read the header only)
+    uint8_t cap[sizeof(Header) + 1];
+    cap[sizeof(Header)] = env_client_caps();
     for (auto& [k, p] : g_peers) {
-        if (!p->confirmed) continue;
+        if (!p->confirmed || !in_session(*p, now)) continue;
         Header h{kMagic, kVersion, kEnvCap, 0, p->epoch};
+        memcpy(cap, &h, sizeof(h));
+        send(self, p->identity, cap, sizeof(cap), kSendUnreliableNoNagle, kChannel);
+    }
+}
+
+// Every loop: ride-through. Host: whether every player in the game rides through (ride_through.cpp makes up its stalls
+// only then), told to them once a second. Client: "I ride through" to the host once a second.
+DWORD g_ride_sent = 0, g_ride_poll_at = 0;
+void ride_poll(void* self, Send_t send)
+{
+    DWORD now = GetTickCount();
+    if (g_ride_poll_at && now - g_ride_poll_at < 250) return;
+    g_ride_poll_at = now;
+    const bool host = ride_host_on();
+    if (!host && !ride_client_on()) return;
+    std::lock_guard lock(g_peers_mu);
+    if (host) {
+        bool all = true;
+        int riding = 0;
+        for (auto& [k, p] : g_peers) {
+            if (!p->last_send || now - p->last_send > kRideFreshMs) continue; // not in this session
+            if (!p->confirmed) { // no mod (or not yet said hello): it would see made-up ticks as a fast-forward
+                all = false;
+                continue;
+            }
+            const DWORD rep = p->backlog_at.load(std::memory_order_relaxed);
+            if (!rep || now - rep > kRideFreshMs) continue; // still loading the world: not playing yet
+            if (!p->ride_cap_at || now - p->ride_cap_at > kRideFreshMs) all = false;
+            else riding++;
+        }
+        ride_set_peers(all, riding);
+        if (now - g_ride_sent < kRideEveryMs) return;
+        g_ride_sent = now;
+        uint8_t buf[sizeof(Header) + 1];
+        buf[sizeof(Header)] = ride_host_flags();
+        for (auto& [k, p] : g_peers) {
+            if (!p->confirmed || !in_session(*p, now) || !p->ride_cap_at || now - p->ride_cap_at > kRideFreshMs) continue;
+            Header h{kMagic, kVersion, kRideHost, 0, p->epoch};
+            memcpy(buf, &h, sizeof(h));
+            send(self, p->identity, buf, sizeof(buf), kSendUnreliableNoNagle, kChannel);
+        }
+        return;
+    }
+    if (now - g_ride_sent < kRideEveryMs) return;
+    g_ride_sent = now;
+    for (auto& [k, p] : g_peers) {
+        if (!p->confirmed || !in_session(*p, now)) continue;
+        Header h{kMagic, kVersion, kRideCap, 0, p->epoch};
         send(self, p->identity, &h, sizeof(h), kSendUnreliableNoNagle, kChannel);
     }
 }
@@ -506,15 +573,17 @@ void push_poll(void* self, Send_t send)
         uint8_t boxes[kMaxPacket];
         uint32_t box_bytes = push_host_payload(boxes+sizeof(Header),uint32_t(sizeof(boxes)-sizeof(Header)));
         for (auto& [k, p] : g_peers) {
-            if (!p->confirmed) continue;
+            if (!p->confirmed || !in_session(*p, now)) continue;
             if (box_bytes) {
                 Header h{kMagic,kVersion,kPushHostState,0,p->epoch};
                 memcpy(boxes,&h,sizeof h);
                 send(self,p->identity,boxes,uint32_t(sizeof(Header)+box_bytes),kSendUnreliableNoNagle,kChannel);
             }
             if (cap) {
-                Header h{kMagic, kVersion, kPushCap, 0, p->epoch};
-                send(self, p->identity, &h, sizeof(h), kSendUnreliableNoNagle, kChannel);
+                if (push_follows_claims()) { // else the host can't check claims and refuses them all: clients don't make them
+                    Header h{kMagic, kVersion, kPushCap, push_cap_flags(), p->epoch}; // older clients ignore the count
+                    send(self, p->identity, &h, sizeof(h), kSendUnreliableNoNagle, kChannel);
+                }
                 Header h2{kMagic, kVersion, kPushCap2, 0, p->epoch};
                 send(self, p->identity, &h2, sizeof(h2), kSendUnreliableNoNagle, kChannel);
             }
@@ -532,7 +601,7 @@ void push_poll(void* self, Send_t send)
     uint32_t n = push_client_payload(buf + sizeof(Header), uint32_t(sizeof(buf) - sizeof(Header)));
     if (!n && !nf && !nf2) return;
     for (auto& [k, p] : g_peers) {
-        if (!p->confirmed || !p->push_cap_at || now - p->push_cap_at > kPushFreshMs) continue;
+        if (!p->confirmed || !in_session(*p, now) || !p->push_cap_at || now - p->push_cap_at > kPushFreshMs) continue;
         if(n) {
             Header h{kMagic,kVersion,kPushState,0,p->epoch};memcpy(buf,&h,sizeof h);
             send(self,p->identity,buf,uint32_t(sizeof(Header)+n),kSendUnreliableNoNagle,kChannel);
@@ -592,6 +661,9 @@ void on_packet(void* self, const uint8_t* msg, Send_t send)
         version_on_manifest(p.index, reinterpret_cast<const char*>(data + sizeof(Header)), size_t(size) - sizeof(Header));
         return;
     }
+    // Everything below but the tick copies is about the game shared with this peer: only from a peer in it. (Copies
+    // follow the game's own channel-0 sends, which only go to players in the game.)
+    if (h.type != kTicks && !in_session(p, GetTickCount())) return;
     if (h.type == kLodCap) {
         p.lod_cap_at.store(GetTickCount(), std::memory_order_relaxed);
         return;
@@ -599,6 +671,18 @@ void on_packet(void* self, const uint8_t* msg, Send_t send)
     if (h.type == kEnvCap) {
         const DWORD now = GetTickCount();
         p.env_cap_at = now ? now : 1; // 0 = never
+        // 1.13.1+: bit 0 = its tornado patch is in place and on. Before, every peer with the sea state said it had it,
+        // also one whose tornado site wasn't found or with tornado_fix=0, and the host switched the fix on for it.
+        p.env_tornado = size < int(sizeof(Header) + 1) || (data[sizeof(Header)] & 1);
+        return;
+    }
+    if (h.type == kRideCap) {
+        const DWORD now = GetTickCount();
+        p.ride_cap_at = now ? now : 1; // 0 = never
+        return;
+    }
+    if (h.type == kRideHost) {
+        if (size >= int(sizeof(Header) + 1) && !ride_host_on()) ride_on_host_flags(data[sizeof(Header)]);
         return;
     }
     if (h.type == kEnvState) {
@@ -609,17 +693,20 @@ void on_packet(void* self, const uint8_t* msg, Send_t send)
         lod_on_set(data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
         return;
     }
+    // Push messages by role: a host takes a client's states and forces, a client takes its host's caps, states and
+    // refusals (a host never cleared the refusals a client sent it: they piled up for the session).
     if (h.type == kPushCap) {
+        if (push_hosting()) return;
         p.push_cap_at = GetTickCount();
-        push_on_host_cap();
+        push_on_host_cap(h.count);
         return;
     }
     if (h.type == kPushState) {
-        push_on_states(p.index, data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
+        if (push_hosting()) push_on_states(p.index, data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
         return;
     }
     if (h.type == kPushCap2) {
-        p.push_cap2_at = GetTickCount();
+        if (!push_hosting()) p.push_cap2_at = GetTickCount();
         return;
     }
     if (h.type == kPushForce2) {
@@ -636,7 +723,7 @@ void on_packet(void* self, const uint8_t* msg, Send_t send)
         return;
     }
     if (h.type == kPushDeny) {
-        push_on_denies(data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
+        if (!push_hosting()) push_on_denies(data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
         return;
     }
     if (h.type == kBacklog) {
@@ -865,7 +952,7 @@ void send_backlog(void* self, Send_t send)
     uint8_t buf[sizeof(Header) + sizeof(uint32_t)];
     std::lock_guard lock(g_peers_mu);
     for (auto& [k, p] : g_peers) {
-        if (!p->confirmed) continue;
+        if (!p->confirmed || !in_session(*p, now)) continue;
         Header h{kMagic, kVersion, kBacklog, 0, p->epoch};
         uint32_t d = uint32_t(depth);
         memcpy(buf, &h, sizeof(h));
@@ -902,6 +989,7 @@ void dup_poll(void* self, Receive_t recv, Send_t send)
     lod_poll(self, send);
     push_poll(self, send);
     env_poll(self, send);
+    ride_poll(self, send);
     sdk_poll(self, send);
     void* msgs[64];
     for (int batch = 0; batch < kPollBatches; ++batch) {
@@ -937,8 +1025,8 @@ bool dup_peer_reporting(const void* identity, DWORD max_age_ms)
     std::lock_guard lock(g_peers_mu);
     auto it = g_peers.find(k);
     if (it == g_peers.end()) return false;
-    DWORD at = it->second->backlog_at.load(std::memory_order_relaxed);
-    return at && GetTickCount() - at <= max_age_ms;
+    const DWORD at = it->second->backlog_at.load(std::memory_order_relaxed), now = GetTickCount();
+    return at && now - at <= max_age_ms && in_session(*it->second, now);
 }
 
 int dup_max_peer_backlog(DWORD max_age_ms, int& peers)
@@ -949,11 +1037,51 @@ int dup_max_peer_backlog(DWORD max_age_ms, int& peers)
     std::lock_guard lock(g_peers_mu);
     for (auto& [k, p] : g_peers) {
         DWORD at = p->backlog_at.load(std::memory_order_relaxed);
-        if (!at || now - at > max_age_ms) continue;
+        if (!at || now - at > max_age_ms || !in_session(*p, now)) continue;
         peers++;
         worst = std::max(worst, p->backlog.load(std::memory_order_relaxed));
     }
     return worst;
+}
+
+int dup_modded_steam_ids(uint64_t* out, int max)
+{
+    int n = 0;
+    const DWORD now = GetTickCount();
+    std::lock_guard lock(g_peers_mu);
+    for (auto& [k, p] : g_peers) {
+        if (n >= max) break;
+        if (!p->confirmed.load(std::memory_order_relaxed) && !p->backlog_at.load(std::memory_order_relaxed)) continue;
+        // Players in the game within the last minute: on a long-running server the peers of everyone who ever joined
+        // would otherwise fill `max` (in Steam ID order) and leave a current modded player out, counted as vanilla too.
+        const DWORD sent = p->last_send.load(std::memory_order_relaxed);
+        if (!sent || now - sent > 60000) continue;
+        int32_t type = 0;
+        uint64_t id = 0;
+        memcpy(&type, p->identity, sizeof type);
+        memcpy(&id, p->identity + 8, sizeof id);
+        if (type == 16 && id) out[n++] = id; // a SteamID identity
+    }
+    return n;
+}
+
+int dup_peer_backlogs(DWORD max_age_ms, PeerBacklog* out, int max)
+{
+    int n = 0;
+    DWORD now = GetTickCount();
+    std::lock_guard lock(g_peers_mu);
+    for (auto& [k, p] : g_peers) {
+        if (n >= max) break;
+        DWORD at = p->backlog_at.load(std::memory_order_relaxed);
+        if (!at || now - at > max_age_ms || !in_session(*p, now)) continue;
+        int32_t type = 0;
+        uint64_t id = 0;
+        memcpy(&type, p->identity, sizeof type);
+        memcpy(&id, p->identity + 8, sizeof id);
+        if (type != 16 || !id) continue; // a SteamID identity
+        out[n++] = {id, p->backlog.load(std::memory_order_relaxed)};
+    }
+    return n;
 }
 
 void dup_log_status()

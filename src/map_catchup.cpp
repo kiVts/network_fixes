@@ -9,6 +9,7 @@
 #include "host_map_bridge.h"
 
 double host_map_pacing_period_ms();
+int host_other_players(); // host_watch.cpp: -1 unknown, 0 nobody else playing
 
 #include <windows.h>
 #include <intrin.h>
@@ -26,7 +27,10 @@ constexpr uintptr_t kMainLoop = 0x140848ae0;
 constexpr uintptr_t kIsHost = 0x140ceb6ff;                     // byte: 1 host / single player, 0 client
 constexpr uintptr_t kCatchUp = 0x1408686c0;
 constexpr uint32_t kQueueCount = 0xce300;
-constexpr uint32_t kFrontState = 0x350, kSimulation = 0xce190; // verified in both supported builds' main loops
+constexpr uint32_t kFrontState = 0x350, kSimulation = 0xce190; // the original build's (game_field keys)
+// On the running build: game_field() at install (the part is off when one isn't known). They start at the original
+// build's offsets for the tests, which never install.
+uint32_t g_off_queue = kQueueCount, g_off_front = kFrontState, g_off_sim = kSimulation;
 constexpr uint32_t kBehind = 14; // above this the game's own catch-up formula runs its full 10 ticks per call
 
 using U = uint64_t;
@@ -47,13 +51,38 @@ uint64_t g_editor_rt_frames = 0;            // frames whose cap included more th
 double g_editor_frame_ms_sum = 0;           // for the 10 s line's average frame time
 uint64_t g_editor_frame_ms_n = 0;
 int g_host_map_budget_ms = host_map::default_budget_ms;
+int g_host_map_min_fps = host_map::default_min_fps;
+bool g_host_map_editor = true; // [net] host_editor_batch: the workbench (any screen in front of the world) too
 bool g_host_map_ready = false;
 thread_local host_map::Scheduler g_host_map_schedule;
 thread_local U g_host_map_game = 0;
+thread_local uintptr_t g_host_map_front = 0;
 thread_local uint32_t g_host_map_step = 16;
 std::atomic<uint64_t> g_host_map_epoch{1};
 thread_local uint64_t g_host_map_epoch_seen = 0;
 LARGE_INTEGER g_freq{};
+
+constexpr uintptr_t kSimulate = 0x14073f890;
+using Simulate_t = void(__fastcall*)(U, U, U, U, U, U, U, U, U, U, U, U);
+Simulate_t g_orig_simulate = nullptr;
+bool g_editor_apply_only = false;
+thread_local bool tl_editor_frame = false;     // inside an editor frame's world call on this thread
+thread_local bool tl_editor_simulated = false; // this editor frame's world call has simulated once already
+std::atomic<uint64_t> g_editor_skipped{0};
+uint64_t g_editor_skipped_logged = 0;
+DWORD g_editor_skip_since = 0;
+
+void __fastcall simulate_detour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10, U a11, U a12)
+{
+    if (tl_editor_frame && g_editor_apply_only && g_is_host && !*g_is_host) {
+        if (tl_editor_simulated) {
+            g_editor_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        tl_editor_simulated = true; // the frame's first tick: simulated, so the shared world is finished
+    }
+    g_orig_simulate(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+}
 
 volatile LONG* g_editor_tid = nullptr;
 volatile LONG* g_editor_limit = nullptr;
@@ -134,15 +163,15 @@ bool install_editor_limit(uint8_t* fn, size_t size, int ticks)
 
 bool editor_front(U game)
 {
-    auto front = *reinterpret_cast<const uintptr_t*>(game + kFrontState);
-    auto sim = *reinterpret_cast<const uintptr_t*>(game + kSimulation);
+    auto front = *reinterpret_cast<const uintptr_t*>(game + g_off_front);
+    auto sim = *reinterpret_cast<const uintptr_t*>(game + g_off_sim);
     return front && sim && front != sim;
 }
 
 bool simulation_front(U game)
 {
-    auto front = *reinterpret_cast<const uintptr_t*>(game + kFrontState);
-    return front && front == *reinterpret_cast<const uintptr_t*>(game + kSimulation);
+    auto front = *reinterpret_cast<const uintptr_t*>(game + g_off_front);
+    return front && front == *reinterpret_cast<const uintptr_t*>(game + g_off_sim);
 }
 
 std::atomic<bool> g_inline{false}; // written by the main thread, cleared by the update thread when it takes over
@@ -160,7 +189,7 @@ double ms_since(LONGLONG t0)
     return double(now.QuadPart - t0) * 1000.0 / double(g_freq.QuadPart);
 }
 
-uint32_t queued(U game) { return *reinterpret_cast<const uint32_t*>(game + kQueueCount); }
+uint32_t queued(U game) { return *reinterpret_cast<const uint32_t*>(game + g_off_queue); }
 
 void note_inline(U game, DWORD now)
 {
@@ -184,24 +213,27 @@ void __fastcall tick_detour(U game, U a2, U a3, U a4)
     bool client = !*g_is_host;
     bool main = ret >= g_main_lo && ret < g_main_hi;
     if (!main) g_host_map_epoch.fetch_add(1, std::memory_order_relaxed);
-    // Native main-loop ownership has already stopped/joined the update worker.
-    // All ticks finish before returning to map drawing; never move them onto a
-    // concurrent worker. Foreground editors retain their separate policy.
-    if (!client && main && simulation_front(game) && g_host_map_ready) {
-        const auto simulation = *reinterpret_cast<const uintptr_t*>(game + kSimulation);
+    const uintptr_t host_front = client || !main ? 0 : *reinterpret_cast<const uintptr_t*>(game + g_off_front);
+    const bool players = host_front && host_other_players() != 0;
+    const bool workbench = g_host_map_editor && players && editor_front(game) &&
+                           native_object_is_a(reinterpret_cast<const void*>(host_front), "c_game_state_vehicle_editor");
+    if (host_front && g_host_map_ready && (simulation_front(game) || workbench)) {
+        const auto simulation = *reinterpret_cast<const uintptr_t*>(game + g_off_sim);
+        const bool map = host_front == simulation;
         const auto epoch = g_host_map_epoch.load(std::memory_order_relaxed);
-        bool entering = g_host_map_game != game || g_host_map_epoch_seen != epoch;
+        bool entering = g_host_map_game != game || g_host_map_epoch_seen != epoch || g_host_map_front != host_front;
         if (entering) {
-            g_host_map_schedule.reset(); g_host_map_game = game;
+            g_host_map_schedule.reset(); g_host_map_game = game; g_host_map_front = host_front;
             g_host_map_epoch_seen = epoch; g_host_map_step = 16;
         }
         LARGE_INTEGER start; QueryPerformanceCounter(&start);
         const double now = double(start.QuadPart) * 1000.0 / double(g_freq.QuadPart);
         g_host_map_schedule.frame(now, std::max(double(g_host_map_step), host_map_pacing_period_ms()));
+        const double budget = g_host_map_schedule.budget(g_host_map_budget_ms, players ? g_host_map_min_fps : 0);
         double last_ms = 0;
         int ticks = 0;
         for (int i = 0; i < host_map::Scheduler::max_ticks; ++i) {
-            if (i && (!g_host_map_schedule.due() || ms_since(start.QuadPart) + last_ms > g_host_map_budget_ms)) break;
+            if (i && (!g_host_map_schedule.due() || ms_since(start.QuadPart) + last_ms > budget)) break;
             host_map::Call call{uintptr_t(game), g_host_map_schedule.due()};
             auto* previous = host_map::active;
             host_map::active = &call;
@@ -212,28 +244,36 @@ void __fastcall tick_detour(U game, U a2, U a3, U a4)
             if (!call.reached) break; // a transition bypassed the host branch
             g_host_map_step = call.step;
             if (call.allow) { g_host_map_schedule.consumed(); ++ticks; }
-            if (!*g_is_host || !simulation_front(game) ||
-                simulation != *reinterpret_cast<const uintptr_t*>(game + kSimulation)) {
-                g_host_map_schedule.reset(); g_host_map_game = 0;
+            if (!*g_is_host || host_front != *reinterpret_cast<const uintptr_t*>(game + g_off_front) ||
+                simulation != *reinterpret_cast<const uintptr_t*>(game + g_off_sim)) {
+                g_host_map_schedule.reset(); g_host_map_game = 0; g_host_map_front = 0;
                 break; // a tick requested a role/world/foreground transition
             }
         }
+        const double frame_sim_ms = ms_since(start.QuadPart);
+        if (g_host_map_game) g_host_map_schedule.simulated(frame_sim_ms);
         static thread_local double log_at = 0;
         static thread_local uint64_t frames = 0, total_ticks = 0;
-        static thread_local double worst_ms = 0;
-        if (entering) { log_at = now; frames = total_ticks = 0; worst_ms = 0; }
-        ++frames; total_ticks += ticks;
-        worst_ms = std::max(worst_ms, ms_since(start.QuadPart));
+        static thread_local double worst_ms = 0, budget_sum = 0;
+        if (entering) { log_at = now; frames = total_ticks = 0; worst_ms = budget_sum = 0; }
+        ++frames; total_ticks += ticks; budget_sum += budget;
+        worst_ms = std::max(worst_ms, frame_sim_ms);
         if (!log_at) log_at = now;
         if (now - log_at >= 10000) {
-            swlog("host map 10s: %.1f frames/s, %.1f ticks/s, worst frame simulation %.1f ms; budget %d ms, batch cap %d",
-                frames * 1000.0 / (now - log_at), total_ticks * 1000.0 / (now - log_at), worst_ms,
-                g_host_map_budget_ms, host_map::Scheduler::max_ticks);
-            log_at = now; frames = total_ticks = 0; worst_ms = 0;
+            const double tps = total_ticks * 1000.0 / (now - log_at);
+            swlog("host map 10s (%s, %s): %.1f frames/s, %.1f ticks/s (the world at %.0f %% of its pace), the screen "
+                  "%.1f ms a frame, simulation budget %.0f ms a frame (avg; base %d ms, keeps %d frames/s with players), "
+                  "worst frame simulation %.1f ms, batch cap %d",
+                map ? "map" : "workbench / screen", players ? "players connected" : "playing alone",
+                frames * 1000.0 / (now - log_at), tps,
+                100.0 * tps * std::max(double(g_host_map_step), host_map_pacing_period_ms()) / 1000.0,
+                g_host_map_schedule.screen_ms(), budget_sum / double(frames), g_host_map_budget_ms, g_host_map_min_fps,
+                worst_ms, host_map::Scheduler::max_ticks);
+            log_at = now; frames = total_ticks = 0; worst_ms = budget_sum = 0;
         }
         return;
     }
-    g_host_map_schedule.reset(); g_host_map_game = 0;
+    g_host_map_schedule.reset(); g_host_map_game = 0; g_host_map_front = 0;
     if (client && main && editor_background_frame(game, a2, a3)) {
         g_inline.store(false, std::memory_order_relaxed); // world replay belongs to the worker, so pacing can report
         return;
@@ -256,7 +296,7 @@ void __fastcall tick_detour(U game, U a2, U a3, U a4)
             ? double(frame_now.QuadPart - g_editor_last_frame) * 1000.0 / double(g_freq.QuadPart) : 0.0;
         g_editor_last_frame = frame_now.QuadPart;
         editor_before = queued(game);
-        editor_cap = g_editor_budget.choose(*reinterpret_cast<const uintptr_t*>(game + kFrontState),
+        editor_cap = g_editor_budget.choose(*reinterpret_cast<const uintptr_t*>(game + g_off_front),
                                             editor_before, g_editor_replay_ms, frame_ms);
         if (frame_ms > 0) g_editor_frame_ms_sum += frame_ms, g_editor_frame_ms_n++;
         if (g_editor_budget.owed() > 1) g_editor_rt_frames++;
@@ -266,8 +306,21 @@ void __fastcall tick_detour(U game, U a2, U a3, U a4)
     if (editor && g_editor_tid) InterlockedExchange(g_editor_tid, static_cast<LONG>(GetCurrentThreadId()));
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
+    if (editor && g_editor_apply_only) {
+        if (!g_editor_skip_since) g_editor_skip_since = GetTickCount();
+        tl_editor_frame = true;
+        tl_editor_simulated = false;
+    } else if (!editor && g_editor_skip_since) { // the first world call after the editor (either thread)
+        const uint64_t skipped = g_editor_skipped.load(std::memory_order_relaxed);
+        swlog("editor apply-only: %llu further host ticks applied without simulating while the editor was open (%.1f s; "
+              "each frame's first tick was simulated); the world simulates every tick again", static_cast<unsigned long long>(skipped - g_editor_skipped_logged),
+              (GetTickCount() - g_editor_skip_since) / 1000.0);
+        g_editor_skipped_logged = skipped;
+        g_editor_skip_since = 0;
+    }
     __try { g_orig(game, a2, a3, a4); }
     __finally {
+        tl_editor_frame = false;
         if (editor && g_editor_tid) InterlockedExchange(g_editor_tid, 0);
         if (editor && g_editor_limit) InterlockedExchange(g_editor_limit, g_editor_ticks);
         if (AbnormalTermination() && cooperative) { g_editor_budget.reset(); g_editor_budget_game = 0; g_editor_budget_last_end = 0; }
@@ -345,6 +398,19 @@ bool install()
     g_editor_replay_ms = std::clamp(int(GetPrivateProfileIntW(L"net", L"editor_replay_ms", 16, settings_ini())), 0, 50);
     if (g_editor_replay_ms) g_editor_ticks = 1; // first call / fallback is always one native tick
     g_host_map_budget_ms = std::clamp(int(GetPrivateProfileIntW(L"net", L"host_map_budget_ms", host_map::default_budget_ms, settings_ini())), 0, 50);
+    g_host_map_min_fps = std::clamp(int(GetPrivateProfileIntW(L"net", L"host_map_min_fps", host_map::default_min_fps, settings_ini())), 0, 60);
+    g_host_map_editor = GetPrivateProfileIntW(L"net", L"host_editor_batch", 1, settings_ini()) != 0;
+    // The one switch for all of it (launcher: "Host map and workbench keep the world's pace"): 0 = the game's own one
+    // tick per map / workbench frame, as host_map_budget_ms=0.
+    const bool host_pace = GetPrivateProfileIntW(L"net", L"host_map_workbench_pace", 1, settings_ini()) != 0;
+    if (!host_pace) g_host_map_budget_ms = 0;
+    g_off_queue = uint32_t(game_field("game", kQueueCount));
+    g_off_front = uint32_t(game_field("game", kFrontState));
+    g_off_sim = uint32_t(game_field("game", kSimulation));
+    if (!g_off_queue || !g_off_front || !g_off_sim) {
+        swlog("map catch-up: off (the game object's update queue or screens aren't known on this build)");
+        return false;
+    }
     QueryPerformanceFrequency(&g_freq);
     g_main_lo = reinterpret_cast<uintptr_t>(game_ptr<void*>(kMainLoop));
     // The loop's end from the game's unwind data (its length changes with updates), not a per-build constant.
@@ -354,9 +420,18 @@ bool install()
     if (!g_is_host) return false;
     bool limited = !g_editor_ticks;
     bool ok = hook_game(kTick, reinterpret_cast<void*>(&tick_detour), reinterpret_cast<void**>(&g_orig));
+    if (ok && !host_pace)
+        swlog("host map: off (host_map_workbench_pace=0: the host's map and workbench run the game's one tick a frame)");
     if (ok && g_host_map_budget_ms) {
-        g_host_map_ready = host_map::install(game_ptr<uint8_t*>(kTick), 1776);
-        swlog("host map: %s; same-thread tick budget %d ms, at most %d ticks/frame", g_host_map_ready ? "on" : "FAILED native contract", g_host_map_budget_ms, host_map::Scheduler::max_ticks);
+        constexpr uint32_t kHostClock = 0xce488; // the host's previous tick time (game_field key)
+        static_assert(kHostClock == host_map::original_clock);
+        const uint32_t clock = uint32_t(game_field("game", kHostClock));
+        g_host_map_ready = clock && host_map::install(game_ptr<uint8_t*>(kTick), 1776, clock);
+        swlog("host map: %s; full-screen map%s, while other players are in the game: the world keeps its pace while the "
+              "screen keeps %d frames/s (at least %d ms of simulation a frame; alone: that, and the workbench as the game "
+              "runs it), at most %d ticks/frame", g_host_map_ready ? "on" : "FAILED native contract",
+              g_host_map_editor ? " and workbench" : "", g_host_map_min_fps, g_host_map_budget_ms,
+              host_map::Scheduler::max_ticks);
     }
     if (ok && g_editor_ticks) {
         limited = install_editor_limit(game_ptr<uint8_t*>(kCatchUp), 1728, g_editor_ticks);
@@ -367,12 +442,18 @@ bool install()
         if (!ok || !limited) { g_editor_replay_ms = 0; swlog("editor replay: native cap unavailable; cooperative mode off"); }
         else swlog("editor replay: adaptive cap on; real-time ticks while a tick costs under 16 ms, plus up to %d ms to drain a backlog, max %d ticks per native call; main thread only, one editor callback, no background worker", g_editor_replay_ms, editor_replay::Budget::max_ticks);
     }
+    if (ok && GetPrivateProfileIntW(L"net", L"editor_apply_only", 1, settings_ini())) {
+        g_editor_apply_only = game_live_wrap(kSimulate) &&
+                              hook_game_wrap(kSimulate, reinterpret_cast<void*>(&simulate_detour), reinterpret_cast<void**>(&g_orig_simulate));
+        swlog("editor apply-only: %s", g_editor_apply_only ? "on (client editor in front: each frame's first host tick simulated, further catch-up ticks applied only)"
+                                                           : "FAILED (the world's simulate isn't mapped); editors simulate as before");
+    }
     swlog("map catch-up: %s", !ok ? "FAILED" : g_budget_ms ? "on (client, map open and behind: up to the frame budget)" : "off, map open/close logged only");
     if (ok && g_budget_ms) swlog("map catch-up: frame budget %d ms", g_budget_ms);
     return ok && limited && (!g_host_map_budget_ms || g_host_map_ready);
 }
 
-HookRegistrar reg{{"map open catch-up", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"map open catch-up", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace
 

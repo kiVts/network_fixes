@@ -3,6 +3,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
+#include "resolve.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -18,8 +19,6 @@
 
 namespace {
 
-#include "event_names.inc"
-
 constexpr uintptr_t kApply = 0x14085aeb0;
 constexpr uintptr_t kAuthTransform = 0x140230040;
 constexpr uintptr_t kSeatAttach = 0x14022f930;
@@ -28,8 +27,7 @@ constexpr uintptr_t kSetInputMove = 0x140232230;
 constexpr uintptr_t kSetInputAxis = 0x1402322a0;
 constexpr uintptr_t kAddObject = 0x140544a40;
 constexpr uintptr_t kObjectLoad = 0x140534d30;
-constexpr uintptr_t kSetTarget = 0x1402dbc80; // set_vehicle_body_motion_state target (body, reach tick, 4x4 doubles)
-constexpr int kTypes = 0xc4;
+constexpr int kTypes = 0x100; // event types counted (every build's ids are below)
 constexpr double kJumpM = 3.0, kRevertNearM = 0.02, kRevertFarM = 0.5;
 constexpr int kHistory = 16;
 
@@ -38,13 +36,10 @@ using Apply_t = void(__fastcall*)(U, U, U, U, U, U);
 using Ser_t = void(__fastcall*)(uint8_t* self, uint8_t* stream);
 
 Apply_t g_orig_apply = nullptr;
-using SetTarget_t = void(__fastcall*)(uint8_t* body, uint32_t reach, const double* xform);
-SetTarget_t g_orig_target = nullptr;
-std::atomic<uint64_t> g_targets{0}, g_bad_targets{0};
-std::atomic<int> g_target_logged{0};
 Ser_t g_orig_auth = nullptr, g_orig_seat = nullptr, g_orig_input = nullptr, g_orig_move = nullptr, g_orig_axis = nullptr;
 
 std::atomic<uint64_t> g_events[kTypes];
+std::atomic<uintptr_t> g_event_vtable[kTypes]; // the class of the first event seen of each type (its name in the log)
 std::atomic<uint64_t> g_apply_calls{0}, g_events_total{0}, g_bad_rings{0};
 
 struct Counter {
@@ -158,10 +153,6 @@ void __fastcall input_detour(uint8_t* self, uint8_t* stream) { count(g_input, st
 void __fastcall move_detour(uint8_t* self, uint8_t* stream) { count(g_move, stream); g_orig_move(self, stream); }
 void __fastcall axis_detour(uint8_t* self, uint8_t* stream) { count(g_axis, stream); g_orig_axis(self, stream); }
 
-// --- objects the host adds (event 0x4d) --------------------------------------------------------------------------
-// Logs the first 80 add_object events per session with every double in the first 0x200 bytes of their data that
-// looks like a world coordinate (|v| between 1 and 1e20, or not finite), to see whether an object arrives with its
-// real position or with an impossible one.
 using AddObject_t = U(__fastcall*)(U list, U id, U data, U a4);
 AddObject_t g_orig_add = nullptr;
 std::atomic<int> g_add_logged{0};
@@ -236,34 +227,6 @@ U __fastcall load_detour(U obj, U a2, U stream, U node)
     return r;
 }
 
-// --- host corrections ------------------------------------------------------------------------------------------
-// Every 0x81 correction the client applies: a target transform that isn't finite or is more than 1e6 m out means
-// the host itself sent the impossible position (or it was decoded wrong).
-bool bad_xform(const double* x)
-{
-    __try {
-        for (int i = 0; i < 16; i++)
-            if (!std::isfinite(x[i])) return true;
-        for (int i = 12; i < 15; i++)
-            if (std::fabs(x[i]) > 1e6) return true;
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void __fastcall target_detour(uint8_t* body, uint32_t reach, const double* xform)
-{
-    g_targets.fetch_add(1, std::memory_order_relaxed);
-    if (xform && bad_xform(xform)) {
-        g_bad_targets.fetch_add(1, std::memory_order_relaxed);
-        if (g_target_logged.fetch_add(1) < 20)
-            swlog("audit: host correction (0x81) with an impossible target for body %p, reach tick %u: position (%.6g %.6g %.6g)",
-                  body, reach, xform[12], xform[13], xform[14]);
-    }
-    g_orig_target(body, reach, xform);
-}
-
 // --- events ----------------------------------------------------------------------------------------------------
 void count_ring(const uint8_t* ring)
 {
@@ -280,7 +243,11 @@ void count_ring(const uint8_t* ring)
             const uint8_t* ev = data[(first + i) % cap];
             if (!ev) continue;
             uint32_t t = *reinterpret_cast<const uint32_t*>(ev + 8);
-            if (t < kTypes) g_events[t].fetch_add(1, std::memory_order_relaxed);
+            if (t < kTypes) {
+                g_events[t].fetch_add(1, std::memory_order_relaxed);
+                if (!g_event_vtable[t].load(std::memory_order_relaxed))
+                    g_event_vtable[t].store(*reinterpret_cast<const uintptr_t*>(ev), std::memory_order_relaxed);
+            }
         }
         g_events_total.fetch_add(n, std::memory_order_relaxed);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -295,9 +262,45 @@ void __fastcall apply_detour(U a1, U a2, U a3, U a4, U a5, U a6)
     g_orig_apply(a1, a2, a3, a4, a5, a6);
 }
 
+bool rtti_name(uintptr_t vtable, char* out, size_t size)
+{
+    __try {
+        const auto* col = *reinterpret_cast<const uint32_t* const*>(vtable - sizeof(uintptr_t));
+        if (!col || col[0] != 1) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(col) - col[5];
+        const char* n = reinterpret_cast<const char*>(base + col[3] + 0x10);
+        if (n[0] != '.' || n[1] != '?' || n[2] != 'A') return false;
+        n += 4;
+        static const char* const kPrefixes[] = {"c_server_to_client_event_", "c_network_message_server_to_client_"};
+        for (const char* prefix : kPrefixes) {
+            const size_t len = strlen(prefix);
+            if (!strncmp(n, prefix, len)) n += len;
+        }
+        size_t i = 0;
+        for (; i + 1 < size && n[i] && n[i] != '@'; ++i) out[i] = n[i];
+        out[i] = 0;
+        return i > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const char* event_name(int t)
+{
+    static char names[kTypes][64]; // log thread only
+    static bool tried[kTypes];
+    if (!tried[t]) {
+        const uintptr_t vt = g_event_vtable[t].load(std::memory_order_relaxed);
+        if (!vt) return nullptr;
+        tried[t] = true;
+        if (!rtti_name(vt, names[t], sizeof names[t])) names[t][0] = 0;
+    }
+    return names[t][0] ? names[t] : nullptr;
+}
+
 bool interesting(int t)
 {
-    const char* n = kEventNames[t];
+    const char* n = event_name(t);
     if (!n) return false;
     return strstr(n, "character") || strstr(n, "seat") || strstr(n, "input") || strstr(n, "peer") || strstr(n, "ladder") ||
            strstr(n, "teleport") || strstr(n, "respawn") || strstr(n, "motion_state");
@@ -328,12 +331,12 @@ void log_loop()
             char buf[160];
             for (size_t i = 0; i < order.size() && i < 12; i++) {
                 int t = order[i];
-                snprintf(buf, sizeof(buf), "  0x%x %s %.1f/s", t, kEventNames[t] ? kEventNames[t] : "?", diff[t] / 10.0);
+                snprintf(buf, sizeof(buf), "  0x%x %s %.1f/s", t, event_name(t) ? event_name(t) : "?", diff[t] / 10.0);
                 top += buf;
             }
             for (int t : order) {
                 if (!interesting(t)) continue;
-                snprintf(buf, sizeof(buf), "  0x%x %s %llu", t, kEventNames[t], static_cast<unsigned long long>(diff[t]));
+                snprintf(buf, sizeof(buf), "  0x%x %s %llu", t, event_name(t), static_cast<unsigned long long>(diff[t]));
                 watch += buf;
             }
             swlog("audit 10s events: %llu applied in %llu tick applies (%.1f per apply), bad rings %llu | busiest:%s",
@@ -360,12 +363,6 @@ void log_loop()
             uint64_t s = c.sent.exchange(0), r = c.received.exchange(0);
             if (s || r) swlog("audit 10s %s: sent %llu, received %llu", what, static_cast<unsigned long long>(s), static_cast<unsigned long long>(r));
         };
-        {
-            uint64_t n = g_targets.exchange(0), bad = g_bad_targets.exchange(0);
-            if (n) swlog("audit 10s host corrections (0x81): %llu applied, %llu with an impossible target", static_cast<unsigned long long>(n),
-                         static_cast<unsigned long long>(bad));
-            g_target_logged.store(std::min(g_target_logged.load(), 15));
-        }
         line("seat requests", g_seat);
         line("set_input requests", g_input);
         line("set_input_move requests", g_move);
@@ -380,15 +377,30 @@ bool install()
         return true;
     }
     QueryPerformanceFrequency(&g_freq);
+    uintptr_t server_move=0;
+    if(dedicated_server()) {
+        const uintptr_t table=native_find_vtable("c_client_to_server_request_set_input_move");
+        if(!table) { game_code_missing("set-input-move serializer RTTI");return false; }
+        server_move=*reinterpret_cast<const uintptr_t*>(table);
+    }
+    // Every address first: a part that hooked some and then failed would leave those hooks running without the rest.
+    for (uintptr_t a : {kApply, kAuthTransform, kSeatAttach, kSetInput, kSetInputMove, kSetInputAxis, kAddObject, kObjectLoad}) {
+        if ((a==kSetInputMove&&server_move) || (a==kObjectLoad&&game_live_wrap(kObjectLoad))) continue;
+        if (!game_live_if_mapped(a)) {
+            game_live(a); // logs the address and counts the miss
+            swlog("audit: off (a game function it logs isn't mapped on this build)");
+            return false;
+        }
+    }
     bool ok = hook_game(kApply, reinterpret_cast<void*>(&apply_detour), reinterpret_cast<void**>(&g_orig_apply));
     ok &= hook_game(kAuthTransform, reinterpret_cast<void*>(&auth_detour), reinterpret_cast<void**>(&g_orig_auth));
     ok &= hook_game(kSeatAttach, reinterpret_cast<void*>(&seat_detour), reinterpret_cast<void**>(&g_orig_seat));
     ok &= hook_game(kSetInput, reinterpret_cast<void*>(&input_detour), reinterpret_cast<void**>(&g_orig_input));
-    ok &= hook_game(kSetInputMove, reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_orig_move));
+    ok &= server_move ? hook_address(server_move,reinterpret_cast<void*>(&move_detour),reinterpret_cast<void**>(&g_orig_move)) :
+        hook_game(kSetInputMove, reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_orig_move));
     ok &= hook_game(kSetInputAxis, reinterpret_cast<void*>(&axis_detour), reinterpret_cast<void**>(&g_orig_axis));
     ok &= hook_game(kAddObject, reinterpret_cast<void*>(&add_detour), reinterpret_cast<void**>(&g_orig_add));
-    ok &= hook_game(kObjectLoad, reinterpret_cast<void*>(&load_detour), reinterpret_cast<void**>(&g_orig_load));
-    ok &= hook_game(kSetTarget, reinterpret_cast<void*>(&target_detour), reinterpret_cast<void**>(&g_orig_target));
+    ok &= hook_game_wrap(kObjectLoad, reinterpret_cast<void*>(&load_detour), reinterpret_cast<void**>(&g_orig_load));
     if (!ok) return false;
     std::thread(log_loop).detach();
     swlog("audit: on (tick events by type, character transforms sent / received, seat and input requests; \"audit 10s\" lines)");
@@ -398,3 +410,6 @@ bool install()
 HookRegistrar reg{{"network audit", /*needs_known_build=*/true, &install}};
 
 } // namespace
+
+// tick_bytes.cpp names its message types the same way.
+bool net_rtti_name(uintptr_t vtable, char* out, size_t size) { return vtable && rtti_name(vtable, out, size); }

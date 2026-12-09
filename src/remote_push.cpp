@@ -35,6 +35,7 @@ uintptr_t g_follow_return = 0;
 const volatile uint8_t* g_is_host = nullptr;
 std::atomic<uint64_t> g_applied{0}, g_teleports{0}, g_fast{0};
 bool g_push_on = false, g_smooth_on = false;
+std::atomic<bool> g_tracking{false}; // the hook is in: g_placed follows the remote characters
 constexpr int kSamples = 8;
 constexpr double kSnapM = 5.0, kMaxDelayMs = 250;
 LARGE_INTEGER g_qpf{};
@@ -228,19 +229,28 @@ bool install()
 {
     g_push_on = GetPrivateProfileIntW(L"push", L"remote_push", 1, settings_ini()) != 0;
     g_smooth_on = GetPrivateProfileIntW(L"push", L"smooth", 1, settings_ini()) != 0;
+    // object_push.cpp's host checks each claim against where the remote players are: follow them while it is on
+    bool objects = GetPrivateProfileIntW(L"push", L"objects", 1, settings_ini()) != 0;
     QueryPerformanceFrequency(&g_qpf);
-    if (!g_push_on && !g_smooth_on) {
+    if (!g_push_on && !g_smooth_on && !objects && !dedicated_server()) {
         swlog("remote push: off in settings.ini (pushing and smoothing)");
         return true;
     }
     g_set_velocity = game_ptr<SetVelocity_t>(kSetLinearVelocity);
     g_is_host = game_ptr<const volatile uint8_t*>(kIsHost);
     g_follow_return = reinterpret_cast<uintptr_t>(game_ptr<void*>(kFollowReturn));
+    if (!g_set_velocity || !g_is_host || !g_follow_return) { // a build where one isn't found: the detour would use it
+        swlog("remote push: off (a game address it needs isn't mapped on this build)");
+        return false;
+    }
     if (!hook_game(kCharSetTransform, reinterpret_cast<void*>(&set_transform_detour), reinterpret_cast<void**>(&g_orig)))
         return false;
+    g_tracking.store(true, std::memory_order_release);
     std::thread(log_loop).detach();
     if (g_push_on)
         swlog("remote push: on when hosting (other players' characters keep their walking velocity, measured over %d ticks, max %.0f m/s)", kSpan, kMaxSpeed);
+    else
+        swlog("remote push: off in settings.ini; remote players' positions are still followed (object push checks claims by them)");
     swlog("remote smooth: %s", g_smooth_on ? "on when hosting (other players' characters move between their received poses, shown about one "
                                             "update interval in the past; \"remote smooth 60s\" lines)"
                                           : "off in settings.ini");
@@ -262,6 +272,8 @@ extern "C" __declspec(dllexport) int __cdecl swml_remote_characters(const void**
         if (now - pl.at <= 500 && n < max) out[n++] = ch;
     return n;
 }
+
+bool remote_characters_tracked() { return g_tracking.load(std::memory_order_acquire); }
 
 int remote_character_positions(double out[][3], int max)
 {

@@ -222,6 +222,11 @@ bool install()
         swlog("forecast measure: off ([forecast] measure=0)");
         return true; // off, not failed
     }
+    // Game 1.15.28 removed the correction target it observes (vehicle motion is a buffered stream now).
+    if (game_build() >= kGameBuild_1_15_28 || !game_live_if_mapped(kSetTarget)) {
+        swlog("forecast measure: retired on this game build (no correction targets to observe)");
+        return true;
+    }
     QueryPerformanceFrequency(&g_freq);
     g_apply_lo = reinterpret_cast<uintptr_t>(game_ptr<const void*>(kApply));
     g_apply_hi = g_apply_lo + kApplySize;
@@ -231,6 +236,6 @@ bool install()
     return ok;
 }
 
-HookRegistrar reg{{"forecast stage 0: replica drift measurement", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"forecast stage 0: replica drift measurement", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace

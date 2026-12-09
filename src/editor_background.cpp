@@ -15,7 +15,7 @@ bool install()
               " run on the main thread; cooperative replay is [net] editor_replay_ms", requested);
     return true;
 }
-HookRegistrar reg{{"editor replay safety", false, &install}};
+HookRegistrar reg{{"editor replay safety", false, &install, HookSide::client}};
 } // namespace
 
 bool editor_background_frame(uintptr_t, uintptr_t, uintptr_t)

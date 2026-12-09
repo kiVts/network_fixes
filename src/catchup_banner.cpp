@@ -9,6 +9,8 @@
 static bool status_line(const char*, uint32_t = 0) { return false; } // an SDK without the status line: nothing is shown
 #endif
 
+void conn_rows_scan(const void* session); // conn_rows.cpp
+
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
@@ -17,7 +19,8 @@ static bool status_line(const char*, uint32_t = 0) { return false; } // an SDK w
 namespace {
 
 constexpr uintptr_t kCatchUp = 0x1408686c0;
-constexpr uint32_t kQueueCount = 0xce300;
+constexpr uint32_t kQueueCount = 0xce300; // the original build's (game_field key)
+uint32_t g_off_queue = 0;                // on the running build (install)
 constexpr uint32_t kHideTicks = 14;
 constexpr ULONGLONG kStaleMs = 2000;
 constexpr uint32_t kRed = 0xff1a1ff2; // AABBGGRR, as status_line.h's SWML_STATUS_RED
@@ -35,7 +38,8 @@ bool g_old_core_logged = false;
 void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
 {
     g_orig(g, a2, a3, a4, a5);
-    g_queued.store(*reinterpret_cast<const uint32_t*>(g + kQueueCount), std::memory_order_relaxed);
+    conn_rows_scan(reinterpret_cast<const void*>(a4));
+    g_queued.store(*reinterpret_cast<const uint32_t*>(g + g_off_queue), std::memory_order_relaxed);
     g_at.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
@@ -62,12 +66,17 @@ bool install()
         return true;
     }
     g_show_ticks = std::clamp(int(GetPrivateProfileIntW(L"mp", L"banner_ticks", 30, ini)), 15, 100000);
+    g_off_queue = uint32_t(game_field("game", kQueueCount));
+    if (!g_off_queue) {
+        swlog("catch-up banner: off (the game object's update queue isn't known on this build)");
+        return false;
+    }
     if (!hook_game(kCatchUp, reinterpret_cast<void*>(&catchup_detour), reinterpret_cast<void**>(&g_orig))) return false;
     swml()->on_present(swml_self(), &on_present, nullptr);
     swlog("catch-up banner: on (\"CATCHING UP...\" while more than %u host ticks are queued)", g_show_ticks);
     return true;
 }
 
-HookRegistrar reg{{"catch-up banner", /*needs_known_build=*/true, &install}};
+HookRegistrar reg{{"catch-up banner", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace

@@ -189,7 +189,7 @@ bool aim_trace_install()
     if (!GetPrivateProfileIntW(L"capture",L"enabled",0,settings_ini()) && !GetPrivateProfileIntW(L"aim_trace",L"enabled",0,settings_ini())) return false;
     // Deliberately limited to actual-PE-verified layouts. Future builds fail closed
     // even if a generic function signature happens to continue matching.
-    if (game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6) {
+    if (game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6 && game_build()!=0x6b0b0b98) {
         swlog("aim trace: unavailable (build %x has no verified field contract)",game_build()); return false;
     }
     g_camera=native_find_vtable("c_scene_vehicle_component_camera");
@@ -202,7 +202,8 @@ bool aim_trace_install()
         !contract(loop,aimtrace::body_scene,sizeof aimtrace::body_scene)) {
         swlog("aim trace: unavailable (native camera/body field contract changed)"); return false;
     }
-    g_vehicle_ring=game_build()==0x6a9a9e20?0x4ca8:0x4cb0;
+    g_vehicle_ring=game_field("world",0x4ca8); // the world's vehicle ring (sdk/port_fields.txt)
+    if(!g_vehicle_ring) {swlog("aim trace: unavailable (the world's vehicle ring isn't known on this build)"); return false;}
     g_every=std::clamp(int(GetPrivateProfileIntW(L"aim_trace",L"every_ticks",6,settings_ini())),1,600);
     g_vehicle=GetPrivateProfileIntW(L"aim_trace",L"vehicle_id",0,settings_ini());
     g_on=true;

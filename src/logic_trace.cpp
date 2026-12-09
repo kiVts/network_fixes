@@ -74,7 +74,7 @@ bool g_all=false,g_batch_seen=false;
 bool g_logic_only=false; // [logic_trace] components=logic: microcontrollers, train and logic components only
 uint32_t g_inventory_revision[kComponents]{};
 uint32_t g_mode=UINT32_MAX,g_reason=UINT32_MAX;
-size_t g_world_ring=0,g_slots=0;
+size_t g_world_ring=0,g_world_list_off=0,g_def_gate_type=0,g_slots=0;
 uintptr_t g_world_list=0;
 uintptr_t g_train=0,g_logic=0,g_mc=0,g_slot_vt[6]{};
 LARGE_INTEGER g_frequency{};
@@ -136,8 +136,23 @@ bool read_port(const Port& p,uint32_t* out,uint32_t& count)
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+bool ports_still_current(const Component& c)
+{
+    if(c.id.component_type!=1000)return true;
+    __try {
+        Ring slots;
+        if(!ring(c.pointer+g_slots,slots,1024))return false;
+        for(uint32_t i=0;i<c.nports;++i) {
+            const Port& p=c.ports[i];
+            if(p.native_index>=slots.n || at(slots,p.native_index)!=p.pointer)return false;
+        }
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 void component_sample(Component& c,uint32_t stage,uint32_t unit,uint32_t order)
 {
+    // A controller can rebuild its slots in another wrapper at this same tick boundary.
+    if(!ports_still_current(c))return;
     for(uint32_t i=0;i<c.nports;++i) {
         Port& p=c.ports[i]; uint32_t words[33]{},n=0;
         if(!read_port(p,words,n)) { g_faults++; continue; }
@@ -208,7 +223,7 @@ bool prepare(uintptr_t simulation,uintptr_t player)
         ++g_generation;
         uintptr_t world=rd<uintptr_t>(simulation);Ring vehicles;
         if(!world || !ring(world+g_world_ring,vehicles,16384))return false;
-        g_world_list=world+(game_build()==0x6a9a9e20?0x16a68:0x16a70);
+        g_world_list=world+g_world_list_off;
         uint32_t scanned=0,total_ports=0;
         for(uint32_t vi=0;vi<vehicles.n;++vi) {
             if(++scanned>40000) {g_truncated++;break;}
@@ -242,7 +257,7 @@ bool prepare(uintptr_t simulation,uintptr_t player)
                     if(!slots.n)continue;
                     if(g_nactive==kComponents) {g_truncated++;continue;}
                     Identity key=body_id;memcpy(key.voxel,reinterpret_cast<void*>(c+0x18),sizeof key.voxel);
-                    key.component_type=vt==g_mc?1000:vt==g_train?1001:vt==g_logic && def?rd<uint32_t>(def+0xe70):1002;
+                    key.component_type=vt==g_mc?1000:vt==g_train?1001:vt==g_logic && def?rd<uint32_t>(def+g_def_gate_type):1002;
                     Component* out=cache(c,def,key);if(!out) {g_truncated++;continue;}
                     const uint32_t old_count=out->nports;out->nports=0;bool changed=false;
                     for(uint32_t si=0;si<slots.n;++si) {
@@ -361,7 +376,7 @@ bool logic_trace_install()
     g_capture=GetPrivateProfileIntW(L"capture",L"enabled",0,settings_ini())!=0;
     if(!g_capture && !GetPrivateProfileIntW(L"logic_trace",L"enabled",0,settings_ini()))return false;
     g_capture_vehicle=GetPrivateProfileIntW(L"capture",L"vehicle_id",0,settings_ini());
-    if((game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6) || !resolve(kResolveScope)) {
+    if((game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6 && game_build()!=0x6b0b0b98) || !resolve(kResolveScope)) {
         swlog("logic trace: unavailable (unverified game layout or SDK slot discovery failed)");return false;
     }
     g_slots=addrs().off_scope_slots;
@@ -373,7 +388,11 @@ bool logic_trace_install()
         swlog("logic trace: numeric slot storage contract changed; capture unavailable");return false;
     }
     if(!g_train || !g_logic || !g_mc || !g_slots) {swlog("logic trace: missing native component/slot discovery");return false;}
-    g_world_ring=game_build()==0x6a9a9e20?0x4ca8:0x4cb0;
+    g_world_ring=game_field("world",0x4ca8); // the world's vehicle ring (sdk/port_fields.txt)
+    if(!g_world_ring) {swlog("logic trace: unavailable (the world's vehicle ring isn't known on this build)");return false;}
+    g_world_list_off=game_field("world",0x16a68); // the list the component tick walks (sdk/port_fields.txt)
+    g_def_gate_type=game_field("definition",0xe70); // logic gate type
+    if(!g_world_list_off || !g_def_gate_type) {swlog("logic trace: unavailable (world list / gate type field isn't known on this build)");return false;}
     g_vehicle=GetPrivateProfileIntW(L"logic_trace",L"vehicle_id",0,settings_ini());g_all=GetPrivateProfileIntW(L"logic_trace",L"all_vehicles",0,settings_ini())!=0;
     g_every=g_capture?1:std::clamp(int(GetPrivateProfileIntW(L"logic_trace",L"every_ticks",1,settings_ini())),1,60);
     g_limit_bytes=uint64_t(std::clamp(int(GetPrivateProfileIntW(L"logic_trace",L"max_mb",256,settings_ini())),16,65536))<<20;
