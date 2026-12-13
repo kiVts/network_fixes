@@ -1,3 +1,7 @@
+1.16.0: Rejoins skip mod downloads; no 5-second join freezes; join progress on screen.
+
+1.15.1: Slower PCs keep up; no sliding on ship decks; smoother joins and vehicles.
+
 1.15.0: Updated for v1.15.28 (needs SWML 4.9.0); pushing vehicles works again.
 
 1.14.2: The world no longer stays slow when players are keeping up; the slow-player kick now targets whoever slows it.
