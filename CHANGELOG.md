@@ -1,3 +1,5 @@
+1.17.0: Supports v1.15.33; players on Linux (Proton) no longer crash when joining.
+
 1.16.0: Rejoins skip mod downloads; no 5-second join freezes; join progress on screen.
 
 1.15.1: Slower PCs keep up; no sliding on ship decks; smoother joins and vehicles.
