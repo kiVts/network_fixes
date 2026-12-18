@@ -1,3 +1,5 @@
+1.17.1: Cancel works at every joining step; spamming Refresh List no longer stalls Steam.
+
 1.17.0: Supports v1.15.33; players on Linux (Proton) no longer crash when joining.
 
 1.16.0: Rejoins skip mod downloads; no 5-second join freezes; join progress on screen.
