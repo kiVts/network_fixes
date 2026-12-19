@@ -1,3 +1,5 @@
+1.17.2: Fixes a crash near vehicles whose custom parts your game didn't get.
+
 1.17.1: Cancel works at every joining step; spamming Refresh List no longer stalls Steam.
 
 1.17.0: Supports v1.15.33; players on Linux (Proton) no longer crash when joining.
