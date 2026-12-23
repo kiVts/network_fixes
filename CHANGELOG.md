@@ -1,3 +1,5 @@
+1.17.3: Clicks and seat hotkeys register reliably; joining players slow servers down far less.
+
 1.17.2: Fixes a crash near vehicles whose custom parts your game didn't get.
 
 1.17.1: Cancel works at every joining step; spamming Refresh List no longer stalls Steam.
