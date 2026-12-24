@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr uintptr_t kIntervalAdd = 0x14074745a; // add eax, 5 ; mov ecx, 0x2d0 (the 720-tick cap)
+constexpr uintptr_t kIntervalAdd = 0x14074745a;
 constexpr uint8_t kIntervalBytes[] = {0x83, 0xC0, 0x05, 0xB9, 0xD0, 0x02, 0x00, 0x00};
 constexpr DWORD kStepMs = 250, kCalmMs = 3000, kMaxCalmMs = 60000, kBounceMs = 10000;
 
@@ -53,7 +53,7 @@ void set_n(int n, int queue_ms)
     if (n == g_n) return;
     DWORD old;
     if (!VirtualProtect(g_site + 2, 1, PAGE_EXECUTE_READWRITE, &old)) return;
-    g_site[2] = static_cast<uint8_t>(n); // the imm8 of `add eax, n`: one byte, read by the host tick's next pass
+    g_site[2] = static_cast<uint8_t>(n);
     VirtualProtect(g_site + 2, 1, old, &old);
     FlushInstructionCache(GetCurrentProcess(), g_site + 2, 1);
     swlog("vehicle corrections: nearby vehicles every %d tick(s) (was %d; largest send queue %d ms, worst %d ms since the last "
@@ -248,7 +248,6 @@ void rebuild_groups()
 
 uint64_t seen_key(int vehicle, uint16_t player) { return (uint64_t(uint32_t(vehicle)) << 16) | player; }
 
-// Right after the game computed one body's capped interval for one player (ecx); see the comment at the top.
 void link_interval(swml4::patch::Registers& r)
 {
     uint32_t tick = 0, id = 0;
@@ -297,13 +296,6 @@ void link_interval(swml4::patch::Registers& r)
     }
 }
 
-// Phase: equal intervals still left a carrier and its missiles corrected on different ticks (each its own next-send
-// tick), so at a distance (every 120-180 ticks) each was blended to a host pose of a different moment and they drifted
-// apart between corrections (live 22:19: lags 180 / 180, missiles 1-11 m off their turret at 2 km). Here, right where
-// the game asks whether a body is due for a player (`mov eax, [r15 + 0x33c]` before `cmp [rbx + 0x84], eax`), a linked
-// vehicle's next-send tick is pulled forward to its group's earliest, so the whole group is evaluated, and sent, on the
-// same tick. A member's next-send tick is known from this tick, or from the last one if it wasn't due then (if it was,
-// it may just have been sent and moved on). Only ever earlier: a vehicle is never held back.
 
 void link_due(swml4::patch::Registers& r)
 {
@@ -394,7 +386,7 @@ bool install_link_groups(uint8_t* interval_site)
     if (!hook_game(kPreStep, reinterpret_cast<void*>(&pre_step_detour), reinterpret_cast<void**>(&g_orig_pre)))
         return false;
     if (!swml4::patch::mid_hook(interval_site + 13, kAround + 13, 6, &link_interval)) return false;
-    g_phase_lock = swml4::patch::mid_hook(due_site, kTick, 7, &link_due); // mov eax, [r15 + 0x33c]
+    g_phase_lock = swml4::patch::mid_hook(due_site, kTick, 7, &link_due);
     return true;
 }
 

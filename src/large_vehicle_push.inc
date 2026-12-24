@@ -25,7 +25,7 @@ static_assert(sizeof(WireVehiclePush2)==46);
 VehicleSamples2_t g_vehicle_samples2=nullptr;
 std::vector<WireVehiclePush2> g_force_out2;
 uint32_t g_force_out2_seq=0,g_force_sent2_seq=0;
-struct PeerPush2 {uint32_t seq=0,landed_seq=0;DWORD at=0;std::vector<WireVehiclePush2> pushes;};
+struct PeerPush2 {uint32_t seq=0,landed_seq=0;DWORD at=0;std::vector<WireVehiclePush2> pushes;std::vector<uint32_t> stood;}; // stood: vehicles of the report before
 std::map<int,PeerPush2> g_peer_push2;
 uint64_t g_push2_samples=0,g_push2_packets=0,g_push2_applied=0,g_push2_landings=0,g_push2_rejected=0;
 uint64_t g_push2_reacted=0; // host: steps whose sideways pushes were answered on the body the character stands on
@@ -247,7 +247,9 @@ void apply_vehicle_push2(uint8_t* scene,const RingView& vehicles,const double re
                 double w=std::min(double(f.support),kg*9.81*1.5);F[1]-=w;any=true;g_push2_max_support=std::max(g_push2_max_support,w);
                 if(nfeet<16){Feet& ft=feet[nfeet++];ft.so=so;ft.weight=w;memcpy(ft.offset,offset,sizeof offset);}
             }
-            if(land_now && std::isfinite(f.land) && f.land>0) {
+            // (on a vehicle it already stood on in the report before, nobody lands: players' older versions report a
+            // landing in every step on a moving deck or in a tight doorway)
+            if(land_now && std::isfinite(f.land) && f.land>0 && std::find(it->second.stood.begin(),it->second.stood.end(),f.id)==it->second.stood.end()) {
                 double need=std::min(double(f.land),30.0)-(-u[1]);
                 if(need>0){double hit=std::min(mu*need/kPush2Step,kPush2MaxLandN);F[1]-=hit;any=true;++g_push2_landings;g_push2_max_land=std::max(g_push2_max_land,hit);}
             }
@@ -275,6 +277,10 @@ void apply_vehicle_push2(uint8_t* scene,const RingView& vehicles,const double re
                 g_add_force(scene,feet[i].so,R,P,1);
             }
             ++g_push2_reacted;
+        }
+        if(land_now) {
+            it->second.stood.clear();
+            for(const auto& f:it->second.pushes)if(std::isfinite(f.support) && f.support>0)it->second.stood.push_back(f.id);
         }
         ++it;
     }

@@ -93,6 +93,20 @@ double g_cap_period = 0;
 uint64_t g_cap_id = 0; // the player g_cap_period was learnt from (the one the world is held for at it)
 DWORD g_cap_at = 0, g_cap_logged = 0;
 double g_cap_pending = 0;
+constexpr DWORD kCapJoinMs = 30000;
+bool g_cap_joining = false; // g_cap_period is such a limit
+// What a player manages while it catches up, from where its backlog was largest until it is gone: at least that is its
+// pace (the same client drained 68 ticks within a second). Its reports may be this late, so that much is added to the
+// time. Faster than the known limit: the limit goes there, and the world eases to it on the quick steps, with nothing
+// left to prove on the way.
+constexpr DWORD kDrainSlackMs = 500;
+DWORD g_drain_at = 0;
+int g_drain_raw = 0;
+uint64_t g_drain_ticks = 0, g_drain_id = 0;
+bool g_drain_full = false;
+bool g_drained = false; // the ease-back runs on the quick steps down to g_drained_to, a pace that was shown
+double g_drained_to = kGameTickMs;
+bool g_learn_joins = false;
 DWORD g_cap_quiet = 0;
 constexpr DWORD kCapProbeMs = 10000;
 constexpr DWORD kFrozenReportMs = 2000;
@@ -102,7 +116,7 @@ constexpr int kMaxPlayers = 64;
 // 1.14.0 judged only the largest report, so one frozen joiner hid a slow player with a smaller backlog).
 struct ReportSeen {
     int last = -2;
-    DWORD changed = 0, seen = 0;
+    DWORD changed = 0, seen = 0, first = 0;
 };
 std::map<uint64_t, ReportSeen> g_report_seen;
 // What the period followed at the last step, player by player (the "pacing 5s" line).
@@ -125,19 +139,56 @@ uint64_t g_anchor_ticks = 0;
 // only with a new one, which is when a window ends.
 bool g_map_mode = false; // host_map_pacing_period_ms: the host simulates on its main loop, on_idle doesn't count ticks
 
+// The backlog of the player whose drain is followed is gone: the world goes back quickly to the pace it showed, and a
+// slower limit learnt from it is replaced (one learnt while it loaded in is forgotten).
+void learn_drained(DWORD now, int raw)
+{
+    if (!g_drain_at) return;
+    const double took = double(now - g_drain_at + kDrainSlackMs);
+    const double played = double(g_ticks_total - g_drain_ticks) + double(g_drain_raw - raw);
+    const bool shown_full = g_drain_full;
+    g_drain_at = 0;
+    g_drain_full = false;
+    if (g_learn_joins || played <= 0) return;
+    double sample = std::max(kGameTickMs, took / played);
+    if (shown_full || sample <= kGameTickMs + kFloorMarginMs) sample = kGameTickMs;
+    if (g_cap_period > 0 && g_cap_id == g_drain_id) {
+        if (g_cap_joining) sample = kGameTickMs; // it has loaded in: nothing known against its pace
+        if (sample >= g_cap_period) return;
+        const bool full = sample <= kGameTickMs;
+        g_cap_joining = false;
+        g_cap_period = full ? 0 : sample;
+        g_cap_at = full ? 0 : now ? now : 1;
+        g_floor_period = sample;
+        g_floor_at = g_cap_at;
+    } else if (g_cap_period > 0) {
+        return; // another player's limit holds the world
+    }
+    if (sample >= g_period) return;
+    g_drained = true;
+    g_drained_to = sample;
+    swlog("host pacing: the player %d ticks behind has caught up; back from %.1f to %.1f ticks/s", g_drain_raw,
+          1000.0 / g_period, 1000.0 / sample);
+}
+
 void learn_capacity(DWORD now, int raw, uint64_t raw_id)
 {
     if (g_cap_at && now - g_cap_at > kCapKeepMs) g_cap_period = 0, g_cap_at = 0;
     if (g_map_mode) {
         g_anchor_at = 0;
+        g_drain_at = 0;
         return;
     }
     if (raw < kSaturatedTicks) {
         g_anchor_at = 0;
         g_cap_pending = 0;
+        if (raw >= 0) learn_drained(now, raw);
+        g_drain_at = 0;
         if (raw < 0) g_cap_period = 0, g_cap_at = 0;
         return;
     }
+    if (!g_drain_at || raw >= g_drain_raw || raw_id != g_drain_id)
+        g_drain_at = now ? now : 1, g_drain_raw = raw, g_drain_ticks = g_ticks_total, g_drain_id = raw_id, g_drain_full = false;
     if (!g_anchor_at) {
         g_anchor_at = now ? now : 1, g_anchor_raw = raw, g_anchor_ticks = g_ticks_total;
         return;
@@ -151,6 +202,7 @@ void learn_capacity(DWORD now, int raw, uint64_t raw_id)
     const double sample = std::clamp(1000.0 / rate, kGameTickMs, g_catchup_max_ms);
     if (sample <= kGameTickMs + kFloorMarginMs) {
         // It plays the game's own pace and more (a stall on its PC is over): nothing to hold the world for.
+        g_drain_full = raw_id == g_drain_id;
         g_cap_period = 0, g_cap_at = 0;
         g_floor_period = sample;
         g_floor_at = now ? now : 1;
@@ -164,6 +216,8 @@ void learn_capacity(DWORD now, int raw, uint64_t raw_id)
     g_cap_period = g_cap_period > 0 && sample > g_cap_period ? 0.5 * (g_cap_period + sample) : sample;
     g_cap_at = now ? now : 1;
     g_cap_id = raw_id;
+    const auto seen = g_report_seen.find(raw_id);
+    g_cap_joining = !g_learn_joins && seen != g_report_seen.end() && now - seen->second.first < kCapJoinMs;
     // where the fast ease-back stops (below, the slow 0.05 ms steps; above, step() holds it while this is known)
     g_floor_period = g_cap_period;
     g_floor_at = g_cap_at;
@@ -291,6 +345,7 @@ void step(DWORD now)
     bool held_any = false;
     int vanilla_counted = 0;   // players without the mod that count now
     bool vanilla_over = false; // one of them over its target (not held)
+    bool vanilla_sinking_deep = false; // a counted one losing ground past the deep catch-up threshold: straight to max_tick_ms
     int vanilla_frames = 0;    // the lowest logic loop rate a counted one reported lately under kVanillaIdleLoops, 0 = none
     uint64_t frames_id = 0, raw_id = 0; // whose those are (the player the world is held for, g_holding)
     bool cap_held = false;              // this step's ease-back stopped at the learnt limit
@@ -311,6 +366,7 @@ void step(DWORD now)
         const int b = reports[i].backlog;
         peers++;
         ReportSeen& s = g_report_seen[id];
+        if (!s.first) s.first = now ? now : 1;
         if (s.last != b || !s.changed) s.last = b, s.changed = now ? now : 1;
         s.seen = now ? now : 1;
         const PlayerView* v = view_of(id);
@@ -349,6 +405,7 @@ void step(DWORD now)
             } else {
                 behind = std::max(behind, scaled);
                 vanilla_over |= scaled > g_target;
+                if (v.sinking && v.reported > 60) vanilla_sinking_deep = true; // not when held for its network queue
                 if (v.rate > 0 && v.rate < kVanillaIdleLoops && v.quiet_ms >= 0 && v.quiet_ms <= v.window_ms &&
                     (!vanilla_frames || v.rate < vanilla_frames))
                     vanilla_frames = v.rate, frames_id = v.steam_id;
@@ -381,6 +438,7 @@ void step(DWORD now)
     // Where a client last started falling behind: the fast ease-back stops above it, so a slow client's limit is
     // approached at the old 0.05 ms a step (a short stall starts at 16 ms, so it never stands in the way there).
     const bool behind_now = peers > 0 && behind > g_target;
+    if (behind_now || g_period <= kGameTickMs + 0.05) g_drained = false;
     if (behind_now && !g_was_behind) {
         g_floor_period = g_period;
         g_floor_at = now ? now : 1;
@@ -413,6 +471,7 @@ void step(DWORD now)
             g_period = std::max(ceiling, g_period - 0.1);
         } else {
             g_period = std::min(ceiling, g_period + std::min(0.5, 0.04 + 0.002 * (behind - g_target)));
+            if (vanilla_sinking_deep) g_period = std::max(g_period, std::min(ceiling, g_max_ms));
             // Its limit is known: there at once, with room to drain, instead of growing 0.16 ms a step from wherever.
             if (g_cap_period > 0)
                 g_period = std::max(g_period, std::min(ceiling, g_cap_period * (raw > 60 ? kCapDrainDeep : kCapDrainNear)));
@@ -421,6 +480,7 @@ void step(DWORD now)
         double step = 0.05;
         const double proven = g_quiet_since ? g_quiet_period - g_period : 0;
         if (proven > kProvenMs) step = std::min(kQuietMaxStep, 0.05 * (1.0 + (proven - kProvenMs) * 4.0));
+        if (g_drained && g_period > g_drained_to) step = kQuietMaxStep; // learn_drained
         if (g_floor_at && step > 0.05) step = std::max(0.05, std::min(step, g_period - (g_floor_period + kFloorMarginMs)));
         double eased = std::max(kGameTickMs, g_period - step);
         if (g_cap_period > 0 && eased < g_cap_period) eased = std::min(g_period, g_cap_period), cap_held = true;
@@ -589,9 +649,6 @@ std::atomic<DWORD> g_idle_at{0}, g_map_at{0}; // last on_idle / host_map_pacing_
 constexpr uint32_t kDriverSwitchTicks = 30;
 std::atomic<uint32_t> g_ticks_without_idle{0};
 DWORD g_host_ticks_since = 0;
-// ms since a GetTickCount stamp (0 = never: a long time). Signed: a stamp taken in the same timer tick reads as 0, not
-// as the 49 days the unsigned difference gives when the stamp is a millisecond ahead (first try stored now | 1: one
-// host tick in two took the update loop's events as gone, live lab).
 bool recent(DWORD at, DWORD now) { return at && int32_t(now - at) < int32_t(kDriverSwitchMs); }
 
 void on_idle(int64_t start, void*)
@@ -638,6 +695,7 @@ bool install()
     g_catchup_max_ms = std::clamp(int(GetPrivateProfileIntW(L"net", L"catchup_max_tick_ms", 40, ini)), int(g_max_ms), 50);
     g_queue_limit_ms = std::max(50, int(GetPrivateProfileIntW(L"net", L"pacing_queue_ms", 250, ini)));
     g_vanilla = GetPrivateProfileIntW(L"net", L"host_pacing_for_vanilla", 0, ini) != 0; // off by default
+    g_learn_joins = GetPrivateProfileIntW(L"net", L"pacing_learn_old", 0, ini) != 0;
     g_vanilla_target = std::clamp(int(GetPrivateProfileIntW(L"net", L"pacing_vanilla_target_ticks", 5, ini)), 5, 200);
     // the base for addon scripts' changes (addon_api.cpp); off = they get "unavailable"
     addon_set_pacing_base(g_on, g_vanilla, int(g_max_ms), int(g_catchup_max_ms));

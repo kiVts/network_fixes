@@ -582,7 +582,6 @@ struct LogBudget {
 
 inline int session_argument(const uint8_t* code, size_t n, uint32_t count_offset)
 {
-    // [base + disp32] memory operand at code[i] (optional REX, opcode, ModRM mod 10): its base register, or -1
     auto mem_base = [&](size_t i, size_t op_len, uint32_t disp) -> int {
         const bool rex = (code[i] & 0xf0) == 0x40;
         const size_t m = i + (rex ? 1 : 0) + op_len;
@@ -607,7 +606,7 @@ inline int session_argument(const uint8_t* code, size_t n, uint32_t count_offset
         static const uint8_t kToRm[] = {0x89, 0x31, 0x01, 0x29, 0x09, 0x21, 0x11, 0x19, 0x87, 0x81, 0x83, 0xc1, 0xd1, 0xd3, 0xf7, 0xff, 0xc7};
         for (uint8_t o : kToReg) if (op == o && reg_is_r) return true;
         for (uint8_t o : kToRm) if (op == o && rm_is_r) return true;
-        if (op == 0x0f && i + 4 <= n) { // movzx / movsx / cmovcc r, r/m
+        if (op == 0x0f && i + 4 <= n) {
             const uint8_t op2 = code[i + 2], m2 = code[i + 3];
             if ((op2 == 0xb6 || op2 == 0xb7 || op2 == 0xbe || op2 == 0xbf || (op2 & 0xf0) == 0x40) && (rex & 4) && ((m2 >> 3) & 7) == low)
                 return true;
@@ -647,7 +646,7 @@ inline int session_argument(const uint8_t* code, size_t n, uint32_t count_offset
         } else if (code[i + ((code[i] & 0xf0) == 0x40 ? 1 : 0)] == 0xf7) {
             base = mem_base(i, 1, count_offset - 8);
         }
-        if (base < 0 || base == 4 || base == 5) continue; // rsp / rbp: a local
+        if (base < 0 || base == 4 || base == 5) continue;
         if (!(aliases & (1u << base))) return -1;          // the ring read through something else
         ++confirmed;
     }

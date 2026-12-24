@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+int lightweight_client_ab_half(int host_tick); // lightweight_client.cpp
+void join_parts_reset();                        // join_snapshot.cpp
+void join_parts(double& snapshot_ms, double& objects_ms, uint32_t& objects, uint32_t& snapshots, double& onjoin_ms, uint32_t& scripts);
+
 namespace {
 
 constexpr uintptr_t kCatchUp = 0x1408686c0, kApply = 0x14085aeb0, kSimulate = 0x14073f890, kHostTick = 0x140865be0,
@@ -78,6 +82,8 @@ struct Stat {
 // lock per sample is uncontended.
 std::mutex g_mu;
 Stat g_apply, g_simulate, g_catchup, g_host_tick, g_requests, g_joins;
+double g_cost_ms = 0; // client: simulate ms and ticks since mp_client_tick_ms last read them (under g_mu)
+uint64_t g_cost_n = 0;
 uint64_t g_ticks = 0, g_catchup_calls = 0, g_main_thread_calls = 0;
 uint32_t g_most_in_call = 0, g_q_max = 0, g_q_now = 0;
 double g_q_sum = 0;
@@ -85,6 +91,13 @@ double g_win_start = 0;
 DWORD g_update_tid = 0;
 DWORD g_last_request = 0; // host: when a player's requests last came in (no "mp host" lines in single player)
 int g_tick_no = 0;        // host tick: the host's latest, or the one this client replayed last
+std::atomic<uint32_t> g_host_newest{0}; // client: the host's newest tick it knows (replayed + still queued), any thread
+
+Stat g_sim_ab[2];
+double g_q_ab[2] = {}, g_q_ab_n[2] = {};
+struct AbTotal {
+    double sim = 0, ticks = 0, q = 0, qn = 0, catchup_calls_multi = 0, calls = 0;
+} g_ab_total[2];
 
 // --- behind episodes (client; the catch-up's thread, under g_mu) -------------------------------------------------
 struct Call {
@@ -194,6 +207,7 @@ void join_check(uint32_t queue, double t, double call_ms, bool render)
         j.first_tick = t;
         swlog("join: first host tick simulated %.1f s after reporting loaded (%.2f MB of session data so far, %u ticks queued)",
               since_join(t), (bulk - j.bulk0) / 1048576.0, queue);
+        js_loaded(); // the join status' steps end here (set_loaded goes with the world request, before the world)
     }
     // Caught up: back to a normal queue after a backlog, or never behind at all (5 s of play without one).
     bool caught = j.simulated && queue <= kCaughtUpTicks && (j.peak > kCaughtUpTicks || t - j.first_tick > 5000);
@@ -246,7 +260,24 @@ void flush(bool host)
               g_tick_no, arrived / s, gap, g_ticks / s, g_q_sum / g_catchup_calls, g_q_max, g_q_now, g_catchup_calls / s,
               static_cast<unsigned long long>(g_main_thread_calls), g_most_in_call, g_catchup.text("").c_str(),
               g_apply.text("apply").c_str(), g_simulate.text("simulate").c_str());
+        if (!g_sim_ab[0].v.empty() || !g_sim_ab[1].v.empty()) {
+            auto half = [](int h) {
+                char b[160];
+                const AbTotal& t = g_ab_total[h];
+                snprintf(b, sizeof b, "%zu ticks, simulate avg/p95 %.2f/%.2f ms, queue %.1f; since start %.0f ticks, %.2f ms, queue %.1f,"
+                         " %.1f%% of catch-up calls ran 2+ ticks", g_sim_ab[h].v.size(), g_sim_ab[h].avg(), g_sim_ab[h].p95(),
+                         g_q_ab_n[h] ? g_q_ab[h] / g_q_ab_n[h] : 0.0, t.ticks, t.ticks ? t.sim / t.ticks : 0.0, t.qn ? t.q / t.qn : 0.0,
+                         t.calls ? 100.0 * t.catchup_calls_multi / t.calls : 0.0);
+                return std::string(b);
+            };
+            const AbTotal &on = g_ab_total[1], &off = g_ab_total[0];
+            const double gain = on.ticks && off.ticks && off.sim ? 100.0 * (1.0 - (on.sim / on.ticks) / (off.sim / off.ticks)) : 0.0;
+            swlog("mp client A/B 5s: cuts on: %s | cuts off: %s | whole tick %.1f%% cheaper with the cuts (since start)",
+                  half(1).c_str(), half(0).c_str(), gain);
+        }
     }
+    g_sim_ab[0].reset(), g_sim_ab[1].reset();
+    g_q_ab[0] = g_q_ab[1] = g_q_ab_n[0] = g_q_ab_n[1] = 0;
     g_apply.reset(), g_simulate.reset(), g_catchup.reset(), g_host_tick.reset(), g_requests.reset(), g_joins.reset();
     g_ticks = g_catchup_calls = g_main_thread_calls = 0;
     g_most_in_call = g_q_max = 0;
@@ -272,6 +303,7 @@ void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
     std::lock_guard lock(g_mu);
     uint32_t ran = uint32_t(g_ticks - ticks_before);
     g_tick_no = tick;
+    if (tick > 0) g_host_newest.store(uint32_t(tick) + after, std::memory_order_relaxed);
     g_ring[g_ring_n++ % kRing] = Call{t0, ms, tl_apply, tl_sim, tick, before, after, ran,
                                       g_update_tid && GetCurrentThreadId() != g_update_tid};
     episode_check(t0 + ms);
@@ -282,6 +314,14 @@ void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
     g_q_sum += after;
     g_q_max = std::max(g_q_max, std::max(before, after));
     g_q_now = after;
+    if (!*g_is_host) {
+        const int h = lightweight_client_ab_half(tick);
+        if (h >= 0) {
+            g_q_ab[h] += after, g_q_ab_n[h]++;
+            g_ab_total[h].q += after, g_ab_total[h].qn++, g_ab_total[h].calls++;
+            if (ran > 1) g_ab_total[h].catchup_calls_multi++;
+        }
+    }
     bool render = g_update_tid && GetCurrentThreadId() != g_update_tid;
     if (!loaded_before && *reinterpret_cast<const uint8_t*>(g + g_loaded_sent)) {
         g_join = Join{};
@@ -289,6 +329,7 @@ void __fastcall catchup_detour(U g, U a2, U a3, U a4, U a5)
         g_join.t0 = t0;
         g_join.bulk0 = g_join.bulk_seen = net_bulk_received();
         swlog("join: reported loaded to the host (set_loaded); from now on every host tick waits for this client to replay it");
+        mod_cache_on_loaded();
     } else if (g_join.on) {
         g_join.ticks += ran;
         join_check(after, now_ms(), ms, render);
@@ -348,7 +389,13 @@ void __fastcall simulate_detour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, 
     aim_trace_sample(a1, a3, *g_is_host != 0);
     std::lock_guard lock(g_mu);
     g_simulate.add(ms);
-    if (!*g_is_host) g_ticks++;
+    if (!*g_is_host) {
+        g_ticks++;
+        g_cost_ms += ms, g_cost_n++;
+        // the tick just simulated follows the last one replayed: the half changes every ab_period ticks, a tick off is nothing
+        const int h = lightweight_client_ab_half(g_tick_no);
+        if (h >= 0) g_sim_ab[h].add(ms), g_ab_total[h].sim += ms, g_ab_total[h].ticks++;
+    }
 }
 
 void __fastcall requests_detour(U a1, U a2, U a3, U a4, U a5)
@@ -375,15 +422,26 @@ void __fastcall joins_detour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8)
 void __fastcall host_tick_detour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8)
 {
     tl_sim = tl_req = tl_join = 0;
+    join_parts_reset();
     double t0 = now_ms();
     o_host_tick(a1, a2, a3, a4, a5, a6, a7, a8);
     double ms = now_ms() - t0;
     std::lock_guard lock(g_mu);
     g_host_tick.add(ms);
     if (a4) g_tick_no = *reinterpret_cast<const int*>(a4 + kTickNo);
-    if (ms > g_stall_ms)
-        swlog("mp stall: host tick %d took %.0f ms (simulate %.0f, players' requests %.0f, joins / world sends %.0f, rest %.0f)", g_tick_no, ms, tl_sim,
-              tl_req, tl_join, ms - tl_sim - tl_req - tl_join);
+    if (ms > g_stall_ms) {
+        // the joins pass split (join_snapshot.cpp): world snapshots (their objects), addon onPlayerJoin, the rest (mod
+        // file downloads, handshakes)
+        double snap = 0, objects_ms = 0, onjoin = 0;
+        uint32_t objects = 0, snaps = 0, scripts = 0;
+        join_parts(snap, objects_ms, objects, snaps, onjoin, scripts);
+        char parts[200] = "";
+        if (snaps || scripts)
+            snprintf(parts, sizeof parts, ": %u world snapshot%s %.0f (%u objects %.0f), onPlayerJoin %.0f (%u scripts), other %.0f", snaps,
+                     snaps == 1 ? "" : "s", snap, objects, objects_ms, onjoin, scripts, tl_join - snap - onjoin);
+        swlog("mp stall: host tick %d took %.0f ms (simulate %.0f, players' requests %.0f, joins / world sends %.0f%s, rest %.0f)", g_tick_no, ms,
+              tl_sim, tl_req, tl_join, parts, ms - tl_sim - tl_req - tl_join);
+    }
     flush(true);
 }
 
@@ -434,3 +492,19 @@ bool install()
 HookRegistrar reg{{"mp watch (tick timing)", /*needs_known_build=*/true, &install}};
 
 } // namespace
+
+bool mp_client_tick_ms(double& ms)
+{
+    std::lock_guard lock(g_mu);
+    if (g_cost_n < 10) return false;
+    ms = g_cost_ms / g_cost_n;
+    g_cost_ms = 0, g_cost_n = 0;
+    return true;
+}
+
+// sim_priority.cpp (render thread): the host's newest tick this client knows of (replayed + queued); false before any.
+bool mp_client_host_newest(uint32_t& tick)
+{
+    tick = g_host_newest.load(std::memory_order_relaxed);
+    return tick != 0;
+}

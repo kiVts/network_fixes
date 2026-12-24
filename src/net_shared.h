@@ -24,6 +24,14 @@ void dup_log_status();
 // Host pacing (pacing.cpp). Client: playout.cpp's latest tick queue depth, if this is a client (catch-up ran in the
 // last second). Host: the largest backlog a peer reported within max_age_ms (-1 if none), and how many reported.
 bool playout_client_depth(int& depth);
+// Ticks the backlog report to the host leaves out while the elastic client can absorb them by batching (0 otherwise).
+int playout_elastic_slack();
+// playout.cpp (any thread): the newest host tick this client applied (0 / false before any)
+bool playout_host_tick(uint32_t& tick);
+// mp_watch.cpp (any thread): the host's newest tick this client knows of (replayed + still queued); false before any
+bool mp_client_host_newest(uint32_t& tick);
+// mp_watch.cpp (client): this PC's average simulate time per host tick since the last call; false with under 10 ticks
+bool mp_client_tick_ms(double& ms);
 // Client: the game simulates on the render thread (full-screen map or another screen such as the editor in front).
 bool map_inline_active();
 int dup_max_peer_backlog(DWORD max_age_ms, int& peers);
@@ -76,6 +84,9 @@ struct PlayerView {
     // Its last report as it sent it (-1 none). `behind` of a counted player grows while a report is overdue (a guess
     // to slow the world on); a client's limit is learnt only from what it reported.
     int reported = -1;
+    // Without the mod: its last report showed more queued than the one before (host_watch kVanillaSinkTicks): its game's
+    // catch-up is losing ground, and at 10 ticks a call it can't win it back by itself.
+    bool sinking = false;
 };
 int host_player_views(DWORD max_age_ms, PlayerView* out, int max);
 // host_watch.cpp: other players in this host's session as of its last client message (none for 3 s: 0); -1 unknown.
@@ -146,6 +157,40 @@ int __fastcall fw_recv(void* self, int channel, void** out, int max);
 void fw_log_status();
 // steamnet.cpp: this peer said it takes its world on channel 12 (after its connect message).
 void net_on_fast_world_cap(const void* identity);
+// mod_cache.cpp: the game queued this player mod files (host, update thread): joining until its world starts.
+void net_mod_files_queued(uint64_t steam_id);
+// mod_cache.cpp (channel 13): set up with steamnet's receive / counted send; polled with channel 15; a client's hello in
+// the first 30 s of a connection; its join finished (mp_watch.cpp: reported loaded).
+void mc_init(Receive_t recv, Send_t send);
+bool mc_on();
+void mc_poll(void* self);
+void mc_on_connect(void* self, const void* identity, Send_t send);
+// For mod_cache.cpp's lanes (extra connections that carry a joiner's mod files): what the host's upload has for joiners.
+struct LaneBudget {
+    int playing = 0;          // players in the game (not joining)
+    double room_bps = 0;      // what joiners may take while someone plays (0: not metered)
+    int play_over_ms = -1;    // the players in the game: the highest ping over its minimum (-1: none)
+    double total_cap = 0;     // the upload all players share, bytes/s (0: not known)
+};
+LaneBudget net_lane_budget();
+void* net_sockets();                                       // ISteamNetworkingSockets of this side (null until Steam is up)
+bool net_set_conn_int(uint32_t conn, int id, int32_t value); // ISteamNetworkingUtils::SetConnectionConfigValueInt32
+void mc_new_connection(const uint8_t* identity); // steamnet: a peer's connection (re)started
+bool mc_hold_send(int channel, const void* data, uint32_t size); // client: hold the game's mod request (Workshop prefetch)
+void mod_cache_on_loaded();
+// join_status.cpp: a joining player's steps on SWML's status line (it also shows catchup_banner's "CATCHING UP...")
+bool js_on();
+void js_sent(const void* identity, int channel, const void* data, uint32_t size); // steamnet send_detour (reliable sends)
+void js_poll(int (*session_state)(const void* identity)); // steamnet stats thread, every 200 ms
+void js_mod_files_listed(uint32_t n);                      // mod_cache: the server's list of its mod files
+void js_mod_file();                                        // mod_cache: the game read a mod file message
+void js_received_ch0(const uint8_t* data, uint32_t size);  // steamnet: a channel-0 message (world pieces)
+void js_loaded();                                          // mp_watch: the first host tick simulated after joining
+void js_catchup(bool shown);                               // catchup_banner
+void jc_init(void* utils, void* alloc_fn);                  // join_cancel.cpp: Steam AllocateMessage for the notice
+void jc_sent(const void* identity, int channel, const void* data, uint32_t size); // steamnet send_detour (reliable sends)
+int jc_receive(void** out, int n, int max);                  // steamnet recv_detour, channel 15: n, or n + 1 with the notice
+void ft_sent(const void* identity, int channel, const void* data, uint32_t size); // fast_ticket.cpp: steamnet sends
 
 // steamnet.cpp: bytes received on channels 1..7 so far (session data: world snapshot, vehicles, mod files).
 uint64_t net_bulk_received();
@@ -158,6 +203,9 @@ int net_send_queue_playing_ms();
 int net_play_over_ms();
 // steamnet.cpp: this player's own Steam ping over its minimum in the last window (-1: not known, or not in the game).
 int net_player_over_ms(uint64_t steam_id);
+// ms since this player's connection last acked (-1: not known). A closed or crashed game goes silent; a slow or frozen
+// one still acks.
+int net_peer_silent_ms(uint64_t steam_id);
 
 // remote_push.cpp (host): where the remote players' characters were put in the last 500 ms; returns how many (<= max).
 int remote_character_positions(double out[][3], int max);
@@ -165,6 +213,8 @@ int remote_character_positions(double out[][3], int max);
 bool remote_characters_tracked();
 
 // object_push.cpp <-> redundancy.cpp (network thread; object_push locks its own state).
+// Unreliable sends since the last call by Steam's answer: sent, ignored, limit exceeded, other (steamnet.cpp).
+void take_unreliable_sends(uint64_t out[4]);
 bool push_enabled();
 bool push_hosting();                                            // on, and this PC hosts
 bool push_follows_claims(); // hosting and able to check claims against the remote players: say so (kPushCap)

@@ -334,6 +334,8 @@ void kick_slow(U session_address)
 }
 
 constexpr DWORD kVanillaScanMs = 250, kVanillaStaleMs = 3000, kVanillaStaleMaxMs = 40000, kVanillaGraceMs = 15000;
+constexpr DWORD kVanillaGoneMs = 1500; // no acks from its connection this long: its game is gone (net_peer_silent_ms)
+constexpr int kVanillaSinkTicks = 30;
 DWORD vanilla_interval_ms(int rate) { return rate > 0 ? DWORD(60000 / std::min(rate, 1000)) : kVanillaStaleMs; }
 DWORD vanilla_stale_ms(int rate)
 {
@@ -350,11 +352,15 @@ bool g_vanilla_on = false;       // host_pacing_for_vanilla (the scan's own test
 bool g_vanilla_possible = false; // host_pacing: an addon script can turn the vanilla scan on (overrideHostPacing)
 bool vanilla_counted() { return g_vanilla_possible && addon_pacing().include_vanilla_players; }
 struct Vanilla {
+    bool silent_logged = false;      // "not counted while silent" logged for this record
     const uint8_t* record = nullptr; // the connection it was seen on (a rejoin is a new record)
     int16_t peer = -1;
     DWORD since = 0;       // this connection first seen: reports noted before it belong to someone else
     DWORD seen = 0, fresh_since = 0; // fresh_since: 0 = stale now
     bool counted = false;            // past the joining grace: late reports count as behind
+    DWORD report_at = 0;             // when the last report of this connection arrived
+    int report_backlog = -1;         // its backlog then
+    bool sinking = false;            // a report showed more queued than the one before (by kVanillaSinkTicks)
 };
 std::map<uint64_t, Vanilla> g_vanilla;
 bool g_vanilla_scanning = false; // vanilla_counted() at the last request
@@ -461,8 +467,25 @@ void scan_vanilla(const uint8_t* session)
         if (backlog < 0 || backlog > 100000) continue;
         const bool reported = r != g_net_stats_at.end() && int32_t(r->second - v.since) >= 0;
         const DWORD quiet = reported ? now - r->second : kVanillaStaleMaxMs + 1;
+        if (reported && r->second != v.report_at) { // a new report on this connection
+            if (v.report_backlog >= 0 && backlog > v.report_backlog + kVanillaSinkTicks) v.sinking = true;
+            else if (v.report_backlog >= 0 && backlog <= v.report_backlog) v.sinking = false;
+            v.report_at = r->second;
+            v.report_backlog = backlog;
+        }
+        view.sinking = v.sinking;
         if (!reported) view.quiet_ms = -1;
         if (v.counted) {
+            if (const int silent = net_peer_silent_ms(steam_id); silent >= int(kVanillaGoneMs)) {
+                if (!v.silent_logged) {
+                    v.silent_logged = true;
+                    swlog("pacing: player %d (no mod): its connection hasn't acked for %d ms (game closed?): not counted while silent",
+                          int(id), silent);
+                }
+                view.state = PlayerView::stale;
+                g_views.push_back(view);
+                continue;
+            }
             if (quiet > kVanillaStaleMaxMs) {
                 // no report at all for 40 s: joining rules again
                 v.counted = false;
@@ -481,14 +504,17 @@ void scan_vanilla(const uint8_t* session)
             continue;
         }
         const bool fresh = reported && quiet <= vanilla_stale_ms(rate);
-        if (!fresh) {
+        // Joining and its report is late: a client whose reports slow down is one whose catch-up calls got slower (they
+        // come every 60 calls), so the grace runs on instead of starting over; only 40 s without any report ends it.
+        const bool late_joiner = reported && v.fresh_since && quiet <= kVanillaStaleMaxMs;
+        if (!fresh && !late_joiner) {
             v.fresh_since = 0;
             view.state = reported ? PlayerView::stale : PlayerView::no_report;
             g_views.push_back(view);
             continue;
         }
         if (!v.fresh_since) v.fresh_since = now ? now : 1;
-        if (now - v.fresh_since < kVanillaGraceMs) {
+        if (now - v.fresh_since < kVanillaGraceMs && !v.sinking) {
             view.state = PlayerView::joining;
             view.grace_left_ms = int(kVanillaGraceMs - (now - v.fresh_since));
             g_views.push_back(view);
@@ -496,8 +522,10 @@ void scan_vanilla(const uint8_t* session)
         }
         v.counted = true;
         players++;
-        worst = std::max(worst, backlog);
-        g_vanilla_counted.emplace_back(steam_id, backlog);
+        const int now_behind = std::min(100000, vanilla_backlog_now(backlog, rate, quiet));
+        worst = std::max(worst, now_behind);
+        g_vanilla_counted.emplace_back(steam_id, now_behind);
+        view.behind = now_behind;
         view.state = PlayerView::counted;
         g_views.push_back(view);
     }

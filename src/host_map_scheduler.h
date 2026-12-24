@@ -2,6 +2,13 @@
 #include <algorithm>
 #include <cmath>
 
+// Wall-clock credit, not simulated time. Bound recovery after a pause so a map
+// frame cannot turn a multi-second stall into an unlimited replay burst.
+//
+// Per frame budget: the host's world and its screen (full-screen map, workbench) share one thread, and every tick the
+// host doesn't run is a tick every player's world loses. So the world takes what keeps it in real time, as long as the
+// screen keeps min_fps: budget = the slowest frame min_fps allows minus what the screen itself took per frame (the
+// frame interval minus the frame's simulation, smoothed), never under the fixed base budget.
 namespace host_map {
 inline constexpr int default_budget_ms = 32;
 inline constexpr int default_min_fps = 15;

@@ -15,6 +15,7 @@
 //
 // Game network thread only (sends, receives, the client's queues), except fw_log_status.
 
+#include "game.h"
 #include "log.h"
 #include "net_shared.h"
 
@@ -133,7 +134,7 @@ void drain(void* self)
             Header h{};
             if (data && size >= int(sizeof(h))) memcpy(&h, data, sizeof(h));
             if (h.magic == kMagic && h.type == kPiece) {
-                unpack(m);
+                if (!env_hosting() && !dedicated_server()) unpack(m); // (nobody sends a host its world: they would only pile up there)
             } else if (h.magic == kMagic && h.type == kCap && h.version >= 1 && (h.codecs & kCodecsWeRead)) {
                 net_on_fast_world_cap(m + kMsgIdentity); // a later version still reads version 1 pieces
             }

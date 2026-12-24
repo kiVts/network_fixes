@@ -88,6 +88,9 @@ struct SeatCopy {
 SeatCopy g_seat_copy[4] = {{kCharButtons, kRecButtons, 16}, {kCharLookCopy, kRecLook, 8}, {kCharFlags, kRecFlags, 5},
                            {kCharLook, kRecLook, 8}};
 
+bool g_seat_ready = false; // installed, with the seat's look and buttons
+bool g_keys_elsewhere = false; // local_first.cpp writes the seat's buttons
+
 // this player's own character: the local peer's entry in the handler's player ring (see the top), or null
 uint8_t* own_character(const uint8_t* ctx)
 {
@@ -118,7 +121,8 @@ void write_seated(const uint8_t* game, uint8_t* ch)
             return;
         const uint8_t* rec = *reinterpret_cast<uint8_t* const*>(game + g_game_world);
         if (!rec || !*reinterpret_cast<void* const*>(ch + g_char_seat)) return; // walking: the sender wrote it already
-        for (const SeatCopy& c : g_seat_copy) memcpy(ch + c.ch, rec + c.rec, c.bytes); // buttons, look (input copy), flags, look
+        for (const SeatCopy& c : g_seat_copy) // buttons, look (input copy), flags, look
+            if (&c != g_seat_copy || !g_keys_elsewhere) memcpy(ch + c.ch, rec + c.rec, c.bytes);
         g_seated_writes.fetch_add(1, std::memory_order_relaxed);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -233,7 +237,7 @@ bool install()
                         reinterpret_cast<void*>(&copy_detour<2>)};
     for (int i = 0; i < 3; i++) {
         uint8_t* s = stubs + i * 16;
-        const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0}; // jmp [rip+0]
+        const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
         memcpy(s, jmp, 6);
         memcpy(s + 6, &detours[i], 8);
     }
@@ -254,6 +258,7 @@ bool install()
         VirtualProtect(sites[i] + 1, 4, old, &old);
         FlushInstructionCache(GetCurrentProcess(), sites[i], 5);
     }
+    g_seat_ready = g_seat_look;
     swlog("own echo: on (the host's echo of this player's own set_input_move no longer overwrites its walking move / look; seated look / buttons / touch from its own input; "
           "\"own echo 30s\" lines)");
     return true;
@@ -262,3 +267,26 @@ bool install()
 HookRegistrar reg{{"own input echo", /*needs_known_build=*/true, &install, HookSide::client}};
 
 } // namespace
+
+// For local_first.cpp. The seat this player's own character is in (null: none, or this part is off) and where the
+// character's 16 bytes of held buttons are, and those the game itself holds as pressed. true: the game takes this player's
+// input now (not in a menu).
+bool net_own_seat(const void* game, const void* ctx, const void** seat, uint8_t** buttons, const uint8_t** pressed)
+{
+    *seat = nullptr;
+    *pressed = nullptr;
+    if (!g_seat_ready) return false;
+    __try {
+        const auto* g = static_cast<const uint8_t*>(game);
+        uint8_t* ch = g ? own_character(static_cast<const uint8_t*>(ctx)) : nullptr;
+        if (!ch) return false;
+        *seat = *reinterpret_cast<void* const*>(ch + g_char_seat);
+        *buttons = ch + g_seat_copy[0].ch;
+        if (const auto* record = *reinterpret_cast<const uint8_t* const*>(g + g_game_world)) *pressed = record + g_seat_copy[0].rec;
+        return *seat && !*reinterpret_cast<const int*>(g + g_no_input[0]) && !*reinterpret_cast<const int*>(g + g_no_input[1]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// local_first.cpp has the seat's buttons from here on (true), or gives them back.
+void net_seat_keys_elsewhere(bool on) { g_keys_elsewhere = on; }

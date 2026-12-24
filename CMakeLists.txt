@@ -35,12 +35,19 @@ swml_add_mod(network_fixes SOURCES
   src/map_catchup.cpp
   src/mp_watch.cpp
   src/catchup_banner.cpp
+  src/join_status.cpp
+  src/join_cancel.cpp
+  src/list_refresh.cpp
+  src/fast_ticket.cpp
+  src/no_window_menu.cpp
   src/correction_rate.cpp
   src/own_echo.cpp
   src/local_first.cpp
   src/tick_bytes.cpp
   src/object_push.cpp
   src/conn_rows.cpp
+  src/sim_priority.cpp
+  src/lightweight_client.cpp
   src/env_sync.cpp
   src/editor_background.cpp
   src/touch_census.cpp
@@ -51,6 +58,11 @@ swml_add_mod(network_fixes SOURCES
   src/server_timer.cpp
   src/host_guard.cpp
   src/read_limits.cpp
+  src/stream_delay.cpp
+  src/pose_first.cpp
+  src/mod_cache.cpp
+  src/join_snapshot.cpp
+  src/vehicle_state.cpp
 )
 target_include_directories(network_fixes PRIVATE src)
 target_compile_definitions(network_fixes PRIVATE SWML_NET_FIXES=1 SWML_NET_DIAG=0)

@@ -1,3 +1,21 @@
+// The world's pace while the full-screen map or an editor is in front: catch up instead of falling further behind.
+//
+// The game normally runs its world on its own thread. With the full-screen map open, or another screen such as the
+// vehicle editor in front of the world, it runs the world on the main thread instead, one call per drawn frame. (The
+// full-screen map keeps its own thread when Physics Fixes runs; then nothing here acts on it.)
+//
+// A client must play every tick its host sends. When drawing and the world take turns on one thread, a client that only
+// just keeps up in normal play falls behind as soon as the map opens, and often only a rejoin ended that. This calls the
+// game's own update again in the same frame while more than 14 ticks are queued, until map_catchup_ms of the frame is
+// spent, so the cost of drawing is shared by more ticks. It is the same function on the same thread as the game's call.
+// The budget counts from the start of the game's own call, and an extra call runs only if the last call's time still
+// fits in what is left, so a slow PC doesn't get even longer frames. Clients only (a host never queues ticks).
+//
+// Settings (settings.ini, [net]): map_catchup_ms (0 = off). Logs "map open:" when the map opens and closes on a
+// client, and "map catch-up 10s:" while it is catching up.
+// Editors and other screens in front use editor_catchup_ticks (1 by default, 0 = the game's behaviour) instead: no
+// extra calls, and a limit on how many ticks one call may play, the first included, since a time budget can't cut a
+// call short. Host ticks stay queued, in order; normal catch-up resumes when the screen closes.
 
 #include "game.h"
 #include "hooks.h"
@@ -23,11 +41,11 @@ int host_other_players(); // host_watch.cpp: -1 unknown, 0 nobody else playing
 namespace {
 
 constexpr uintptr_t kTick = 0x1408483e0;                       // (game state, ?, ?, ?): one update loop iteration
-constexpr uintptr_t kMainLoop = 0x140848ae0;
+constexpr uintptr_t kMainLoop = 0x140848ae0; // the per-frame update on the main thread
 constexpr uintptr_t kIsHost = 0x140ceb6ff;                     // byte: 1 host / single player, 0 client
 constexpr uintptr_t kCatchUp = 0x1408686c0;
 constexpr uint32_t kQueueCount = 0xce300;
-constexpr uint32_t kFrontState = 0x350, kSimulation = 0xce190; // the original build's (game_field keys)
+constexpr uint32_t kFrontState = 0x350, kSimulation = 0xce190;
 // On the running build: game_field() at install (the part is off when one isn't known). They start at the original
 // build's offsets for the tests, which never install.
 uint32_t g_off_queue = kQueueCount, g_off_front = kFrontState, g_off_sim = kSimulation;
@@ -62,6 +80,12 @@ std::atomic<uint64_t> g_host_map_epoch{1};
 thread_local uint64_t g_host_map_epoch_seen = 0;
 LARGE_INTEGER g_freq{};
 
+// Editor apply-only. While an editor is in front of a client's world, the game runs a full world step in every editor
+// frame, which costs the workbench its frame rate. The world isn't drawn then, and a client's world follows its host's
+// updates, so further ticks of the same frame are applied without simulating them. The first tick of each editor frame
+// is always simulated: the editor shares the world, and what it changes is only finished by a world step. Full
+// simulation resumes when the editor closes.
+// [net] editor_apply_only (1 default = that, 0 = simulate every tick in the editor).
 constexpr uintptr_t kSimulate = 0x14073f890;
 using Simulate_t = void(__fastcall*)(U, U, U, U, U, U, U, U, U, U, U, U);
 Simulate_t g_orig_simulate = nullptr;
@@ -84,6 +108,9 @@ void __fastcall simulate_detour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, 
     g_orig_simulate(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
 }
 
+// The game's limit of ten ticks per call is one instruction. Only that instruction is redirected, to a small stub that
+// gives the editor's limit to one thread and ten to every other; it changes no other register, flag or game data. The
+// stub's page is executable and read-only; the thread id and limit it reads are on a separate writable page.
 volatile LONG* g_editor_tid = nullptr;
 volatile LONG* g_editor_limit = nullptr;
 
@@ -120,11 +147,11 @@ bool install_editor_limit(uint8_t* fn, size_t size, int ticks)
     if (!mem) return false;
     uint8_t code[] = {
         0x9c,                                                 // pushfq
-        0x65, 0x44, 0x8b, 0x3c, 0x25, 0x48, 0, 0, 0,         // mov r15d,gs:[48h] (thread id)
-        0x44, 0x3b, 0x3d, 0, 0, 0, 0,                         // cmp r15d,[rip+thread_id]
-        0x41, 0xbf, 10, 0, 0, 0,                              // mov r15d,10
+        0x65, 0x44, 0x8b, 0x3c, 0x25, 0x48, 0, 0, 0,
+        0x44, 0x3b, 0x3d, 0, 0, 0, 0,
+        0x41, 0xbf, 10, 0, 0, 0,
         0x75, 0x07,                                           // jne restore_flags
-        0x44, 0x8b, 0x3d, 0, 0, 0, 0,                         // mov r15d,[rip+editor_limit]
+        0x44, 0x8b, 0x3d, 0, 0, 0, 0,
         0x9d,                                                 // popfq
         0xe9, 0, 0, 0, 0};                                    // jmp site+6
     int32_t tid_rel = static_cast<int32_t>(page - 17);
@@ -213,8 +240,18 @@ void __fastcall tick_detour(U game, U a2, U a3, U a4)
     bool client = !*g_is_host;
     bool main = ret >= g_main_lo && ret < g_main_hi;
     if (!main) g_host_map_epoch.fetch_add(1, std::memory_order_relaxed);
+    // Native main-loop ownership has already stopped/joined the update worker.
+    // All ticks finish before returning to map drawing; never move them onto a
+    // concurrent worker. A host's workbench (any screen in front of the world: the game runs the world the same way,
+    // one call per frame before the screen's update) batches like the map: with one tick per
+    // workbench frame the host's world, and every player's, ran at the workbench's frame rate. Only while other
+    // players are in the session (host_watch: their messages arrive), as is the frame-rate floor below: playing alone
+    // (the host flag is set in single player too) nobody waits for the world, so the workbench keeps the game's own
+    // one tick per frame and the map the fixed budget. Client editors keep their own policy below.
     const uintptr_t host_front = client || !main ? 0 : *reinterpret_cast<const uintptr_t*>(game + g_off_front);
     const bool players = host_front && host_other_players() != 0;
+    // The workbench only: the vehicle editor is the screen the paths above are meant for. Any other
+    // screen in front of the world (the wardrobe, a loading screen) keeps the game's one tick a frame.
     const bool workbench = g_host_map_editor && players && editor_front(game) &&
                            native_object_is_a(reinterpret_cast<const void*>(host_front), "c_game_state_vehicle_editor");
     if (host_front && g_host_map_ready && (simulation_front(game) || workbench)) {
@@ -404,6 +441,7 @@ bool install()
     // tick per map / workbench frame, as host_map_budget_ms=0.
     const bool host_pace = GetPrivateProfileIntW(L"net", L"host_map_workbench_pace", 1, settings_ini()) != 0;
     if (!host_pace) g_host_map_budget_ms = 0;
+    // Game object fields: looked up for the running game version.
     g_off_queue = uint32_t(game_field("game", kQueueCount));
     g_off_front = uint32_t(game_field("game", kFrontState));
     g_off_sim = uint32_t(game_field("game", kSimulation));

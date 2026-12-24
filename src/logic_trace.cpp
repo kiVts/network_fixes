@@ -376,8 +376,10 @@ bool logic_trace_install()
     g_capture=GetPrivateProfileIntW(L"capture",L"enabled",0,settings_ini())!=0;
     if(!g_capture && !GetPrivateProfileIntW(L"logic_trace",L"enabled",0,settings_ini()))return false;
     g_capture_vehicle=GetPrivateProfileIntW(L"capture",L"vehicle_id",0,settings_ini());
-    if((game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6 && game_build()!=0x6b0b0b98) || !resolve(kResolveScope)) {
-        swlog("logic trace: unavailable (unverified game layout or SDK slot discovery failed)");return false;
+    // Any build whose slots, classes, numeric slot storage and fields check out below, whatever its build number;
+    // anything else fails closed.
+    if(!resolve(kResolveScope)) {
+        swlog("logic trace: unavailable (SDK slot discovery failed)");return false;
     }
     g_slots=addrs().off_scope_slots;
     g_train=native_find_vtable("c_scene_vehicle_component_train");g_logic=native_find_vtable("c_scene_vehicle_component_logic_gate");g_mc=native_find_vtable("c_scene_vehicle_component_microprocessor");

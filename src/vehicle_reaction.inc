@@ -6,7 +6,7 @@ uint32_t g_reaction_seq=0;
 ULONGLONG g_reaction_at=0;
 double g_reaction_mass_logged=-1;
 // Second form (vehicle_push2.h), for hosts that take it: what the character does, not a capped force.
-constexpr size_t kObjLinVel=0x390,kObjInvMass=0x3d0;
+constexpr size_t kObjLinVel=0x390,kObjAngVel=0x3b0,kObjInvMass=0x3d0;
 constexpr double kMaxApproach=12,kLandMin=1.0,kMaxLand=30,kSupportMaxG=1.5;
 VehiclePushSample2 g_reaction2[16]{};
 int g_reaction2_n=0;
@@ -43,8 +43,8 @@ void sample_vehicle_reaction(const uint8_t* world,double dt,SwmlVehiclePushSampl
     double weights[16]{},points[16][3]{},forces[16][3]{};
     // second form, world frame, normal impulses only (friction under walking feet is no push): side contacts give the
     // horizontal impulse on the vehicle and the velocity each character body lost into it, contacts from above the
-    // downward impulse and the downward speed each body lost; contact points impulse-weighted
-    double imp2[16][3]{},dv2[16][3][3]{},w2[16]{},pts2[16][3]{},down2[16]{},dvd2[16][3]{};
+    // downward impulse, contacts from below (its ceiling) the upward one; contact points impulse-weighted
+    double imp2[16][3]{},dv2[16][3][3]{},w2[16]{},pts2[16][3]{},down2[16]{},up2[16]{},up_all=0;
     const uint8_t* slot_body[16]{};
     for(int i=0;i<nm;i++) {
         auto m=mans[i];auto a=rd<const uint8_t*>(m,0x5d0),b=rd<const uint8_t*>(m,0x5d8);
@@ -79,8 +79,8 @@ void sample_vehicle_reaction(const uint8_t* world,double dt,SwmlVehiclePushSampl
                     if(std::fabs(ni[1])<.5*total) {
                         for(int k=0;k<3;k+=2){imp2[slot][k]+=ni[k];dv2[slot][mb][k]+=ni[k]*im;}
                     } else if(ni[1]<0) {
-                        down2[slot]-=ni[1];dvd2[slot][mb]-=ni[1]*im;
-                    }
+                        down2[slot]-=ni[1];
+                    } else {up2[slot]+=ni[1];up_all+=ni[1];}
                 }
             }
             impulse[1]=0;double weight=std::hypot(impulse[0],impulse[2]);
@@ -125,13 +125,20 @@ void sample_vehicle_reaction(const uint8_t* world,double dt,SwmlVehiclePushSampl
                 approach=std::clamp(lost+u[0]*dir[0]+u[2]*dir[2],0.0,kMaxApproach);
                 if(!(lost>0))dir[0]=dir[2]=0,approach=0;
             }
-            double down=down2[j],support=0,land=0;
+            // a character pinched between a floor and a ceiling pushes both apart: only the difference is its weight
+            double down=down2[j]-up2[j],support=0,land=0;
             if(down>0) {
                 support=std::min(down/dt,kg*kGravity*kSupportMaxG);
-                double lost=0;for(int b=0;b<3;b++)lost=std::max(lost,dvd2[j][b]);
-                // absolute downward speed: lost is relative to the copy, so add the copy's own downward speed
-                double fall=std::max(lost-kGravity*dt-u[1],g_prev_char_vy_ok?-g_prev_char_vy:0.0);
-                if(fall>kLandMin)land=std::min(fall,kMaxLand);
+                // A landing is a speed the character had towards the copy before the step: what the floor took from all
+                // of it (less what a ceiling, of any vehicle, gave), or its fall at the step before. Standing on a deck
+                // that goes down with it is none.
+                // The deck's own vertical speed is the contact point's: a rolling ship's side moves, its centre doesn't.
+                double deck=u[1]+rd<double>(vehicle,kObjAngVel+16)*pts2[j][0]/w2[j]-rd<double>(vehicle,kObjAngVel)*pts2[j][2]/w2[j];
+                if(!std::isfinite(deck))deck=u[1];
+                double closing=std::max((down2[j]-up_all)/kg-kGravity*dt,g_prev_char_vy_ok?deck-g_prev_char_vy:0.0);
+                // the host takes the fall relative to the ground: add the copy's own downward speed
+                double fall=closing-deck;
+                if(closing>kLandMin && fall>0)land=std::min(fall,kMaxLand);
             }
             if(dir[0]==0 && dir[2]==0 && !(support>0))continue;
             VehiclePushSample2& s=out2[n2++];s={};s.body=vehicle;s.kg=float(kg);

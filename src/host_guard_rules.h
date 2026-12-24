@@ -142,7 +142,7 @@ inline constexpr RuleRow kRuleRows[] = {
 };
 
 struct LeafBody {
-    uintptr_t serializer; // original build
+    uintptr_t serializer;
     const char* hex;
 };
 inline constexpr LeafBody kLeafBodies[] = {
@@ -161,8 +161,6 @@ inline constexpr LeafBody kLeafBodies[] = {
 // offsets in setting:: are trusted only while it passes its signature).
 constexpr uintptr_t kSettingsGetter = 0x140294520;
 constexpr uintptr_t kSettingsNames = 0x1405acdc0; // lua_getGameSettings
-// The world (vehicles, workbench groups): *(*(game + 0xce190) + 0x38), as the request handler passes it to
-// teleport_vehicle's handler, whose signature vouches for the rings' offsets (vehicle_group_ok).
 constexpr uintptr_t kTeleportVehicleHandler = 0x140786460;
 constexpr size_t kGameWorldHolder = 0xce190;
 

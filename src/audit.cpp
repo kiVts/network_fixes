@@ -372,7 +372,7 @@ void log_loop()
 
 bool install()
 {
-    if (!GetPrivateProfileIntW(L"audit", L"enabled", 1, settings_ini())) {
+    if (!GetPrivateProfileIntW(L"audit", L"enabled", 0, settings_ini())) {
         swlog("audit: off in settings.ini");
         return true;
     }

@@ -10,6 +10,8 @@ static bool status_line(const char*, uint32_t = 0) { return false; } // an SDK w
 #endif
 
 void conn_rows_scan(const void* session); // conn_rows.cpp
+bool js_on();               // join_status.cpp
+void js_catchup(bool shown);
 
 #include <windows.h>
 #include <algorithm>
@@ -19,7 +21,7 @@ void conn_rows_scan(const void* session); // conn_rows.cpp
 namespace {
 
 constexpr uintptr_t kCatchUp = 0x1408686c0;
-constexpr uint32_t kQueueCount = 0xce300; // the original build's (game_field key)
+constexpr uint32_t kQueueCount = 0xce300;
 uint32_t g_off_queue = 0;                // on the running build (install)
 constexpr uint32_t kHideTicks = 14;
 constexpr ULONGLONG kStaleMs = 2000;
@@ -52,6 +54,10 @@ void on_present(void*, void*)
     if (show == g_shown) return;
     g_shown = show;
     swlog("catch-up banner: %s (%u ticks queued)", show ? "shown" : "hidden", q);
+    if (js_on()) { // join_status.cpp owns this mod's segment: it shows the banner in place of the join's steps
+        js_catchup(show);
+        return;
+    }
     if (!status_line(show ? "CATCHING UP..." : nullptr, kRed) && !g_old_core_logged) {
         g_old_core_logged = true;
         swlog("catch-up banner: not shown, this SWML is too old for the status line (4.7.11 or newer)");

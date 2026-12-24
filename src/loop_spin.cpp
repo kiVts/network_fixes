@@ -10,7 +10,7 @@ uint8_t* loop_spin_find(void (*loop_begin)(void*), const char** why)
         *why = "the update loop's spin isn't recognised";
         return nullptr;
     }
-    uint8_t* ret = reinterpret_cast<uint8_t*>(addrs().ret_loop_spin); // after CALL clock: SUB EAX,r; CMP EAX,0x10; JB
+    uint8_t* ret = reinterpret_cast<uint8_t*>(addrs().ret_loop_spin);
     if (ret[0] != 0x2B || (ret[1] & 0xF8) != 0xC0 || ret[2] != 0x83 || ret[3] != 0xF8 || ret[4] != 0x10 || ret[5] != 0x72) {
         *why = "the spin's bytes differ (another mod changed them, or a new build)";
         return nullptr;

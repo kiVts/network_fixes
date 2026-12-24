@@ -1,5 +1,7 @@
 
 #include "hooks.h"
+#include "pose_first.h"
+#include "catchup_pace.h"
 #include "log.h"
 #include "net_shared.h"
 #include "sdk.h"
@@ -70,6 +72,21 @@ bool g_rate_control = true;
 int g_fixed_rate_kb = 0; // only used with rate_control=0
 double g_start_rate = 256 * 1024.0, g_min_rate = 32 * 1024.0, g_max_rate = 8192 * 1024.0;
 int g_pace_ms = 40; // 0 = no tick priority
+// A joiner's backlog of tick updates after its world: this many times the live rate (catchup_pace.h; 0 = as the game
+// sends them, all at once), up to kCatchupBurst at once.
+double g_catchup_multiple = 3;
+constexpr double kCatchupBurst = 6;
+double now_ms_precise()
+{
+    static const double f = [] {
+        LARGE_INTEGER q;
+        QueryPerformanceFrequency(&q);
+        return double(q.QuadPart);
+    }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return double(t.QuadPart) * 1000.0 / f;
+}
 int g_nagle_us = 0; // -1 = Steam default (5000)
 int g_mtu = 1200;
 bool g_direct = false;  // allow ICE (direct UDP) for every peer, not only Steam friends / the Steam client's default
@@ -78,6 +95,7 @@ int g_ice_log = 1;      // Steam's rendezvous / ICE messages into network_fixes.
 char g_stun[512] = ""; // [net] stun_servers; "" = keep Steam's own
 bool g_redundancy = true;
 bool g_fast_world = true; // [net] fast_world
+bool g_mod_download_join = true; // [net] mod_download_join (mod_cache.cpp's net_mod_files_queued)
 bool g_log_channels = true; // [mp] channels
 constexpr int64_t kPaceMinBytes = 32 * 1024;
 // The share of a full upload holds Steam's rate under the controller's (steamnet rate control, controller thread);
@@ -141,6 +159,8 @@ struct Peer {
     // anyone feels (it isn't playing yet), so the cap protects only the players already in the game.
     bool world_loading = false;
     bool world_done = false;     // a world went through since it connected: it is in the game
+    catchup_pace::Bucket catchup; // its tick updates after the world, at join_catchup_ticks x the live rate
+    uint64_t catchup_paced = 0;   // sends held by that since its world
     double world_tokens = 0;     // join metering: bytes it may send now (negative: a big piece's debt)
     bool world_bucket = false;   // world_tokens set up (a full bucket on the first metered piece)
     int64_t world_refill_qpc = 0;
@@ -171,6 +191,12 @@ struct Peer {
     bool win_own = false;       // held to its own rate under the global one in this window: not a measure of its path
     bool win_own_changed = false; // its own rate changed in this window: Steam's out_bytes lags it (no wire factor from it)
     bool join_busy = false;     // tick(): loading, with its data waiting (in Steam's queue or held in the game's)
+    ULONGLONG inbound_at = 0; // g_mutex
+    // In its mod download (mod_cache.cpp saw the game queue it mod files; g_mutex): joining until its world starts, however
+    // long the files take (with 20 MB of mods that was 36 s: past the 30 s "just connected" rule it counted as a player in
+    // the game, and its windows as a stalled peer's).
+    bool mod_phase = false;
+    ULONGLONG mod_phase_at = 0;
     std::vector<uint8_t> fw_raw, fw_packed;
     uint64_t fw_raw_bytes = 0, fw_wire_bytes = 0;
     ULONGLONG fw_started = 0;
@@ -346,15 +372,33 @@ void log_latency()
 // Game network thread: Steam's receive time of each tick update, for the client playout buffer.
 // Also the redundant tick copies: our channel is read when the game polls channel 15 (first in its loop),
 // and channel 0 is handed to the game as the merged stream (redundancy.cpp).
-std::atomic<uint64_t> g_bulk_in{0}; // bytes received on channels 1..7 (world, vehicles, mod files), for mp_watch's join line
+std::atomic<uint64_t> g_bulk_in{0}; // bytes received reliably on channels 1..7 (world, vehicles, mod files), for mp_watch's join line
+// SteamNetworkingMessage_t::m_nFlags: on a received message only its Reliable bit is set (the 1.15.28 pose stream on
+// channel 2 is unreliable and isn't bulk).
+constexpr size_t kMsgFlags = 0xc4;
 
 void count_received(int channel, void** out, int n)
 {
     if (n > 0 && out && channel >= 1 && channel <= 7) {
         uint64_t b = 0;
         for (int i = 0; i < n; i++)
-            if (out[i]) b += uint32_t(*reinterpret_cast<const int*>(static_cast<const uint8_t*>(out[i]) + 0x8));
+            if (out[i] && (*reinterpret_cast<const int*>(static_cast<const uint8_t*>(out[i]) + kMsgFlags) & kSendReliable))
+                b += uint32_t(*reinterpret_cast<const int*>(static_cast<const uint8_t*>(out[i]) + 0x8));
         g_bulk_in.fetch_add(b, std::memory_order_relaxed);
+    }
+    // Client: the first piece of a world ({u32 piece 0, u32 total of 256 KB or more}) means the join is past its mod
+    // download (the game asks for the world after downloads_complete): the mod cache finishes its join here (mp_watch's
+    // "reported loaded" may be off on a build it doesn't know yet).
+    if (channel == 0 && n > 0 && out) {
+        for (int i = 0; i < n; i++) {
+            const uint8_t* m = static_cast<const uint8_t*>(out[i]);
+            const uint8_t* d = m ? *reinterpret_cast<const uint8_t* const*>(m) : nullptr;
+            if (!d || *reinterpret_cast<const int*>(m + 0x8) <= 8) continue;
+            uint32_t piece = 0, total = 0;
+            memcpy(&piece, d, 4), memcpy(&total, d + 4, 4);
+            if (piece == 0 && total >= 256 * 1024) mod_cache_on_loaded();
+            js_received_ch0(d, uint32_t(*reinterpret_cast<const int*>(m + 0x8))); // join status: world pieces
+        }
     }
     // Channel 0 is always tracked: the rate controller needs to know which peers still answer (Peer::win_stalled).
     // Channel 15 too: a player's connect message ({0}) starts a join, also one seconds after it left, when this host
@@ -380,6 +424,7 @@ void count_received(int channel, void** out, int n)
                 p->live_since = GetTickCount64();
                 p->fast_cap = p->fast_world = false;
                 p->fw_raw.clear(), p->fw_packed.clear();
+                p->mod_phase = false;
             }
             continue;
         }
@@ -405,6 +450,22 @@ void net_on_fast_world_cap(const void* identity)
     if (p && !p->fast_cap) {
         p->fast_cap = true;
         swlog("net: a joining player has this mod: its world goes packed on channel 12");
+    }
+}
+
+void net_mod_files_queued(uint64_t steam_id)
+{
+    if (!steam_id || !g_mod_download_join) return;
+    std::lock_guard lock(g_mutex);
+    for (Peer& p : g_peers) {
+        int32_t type = 0;
+        uint64_t id = 0;
+        memcpy(&type, p.id, 4);
+        memcpy(&id, p.id + 8, 8);
+        if (!p.used || type != 16 || id != steam_id || p.world_loading || p.world_done) continue;
+        if (!p.mod_phase) swlog("net: a joining player gets the server's mods: joining until its world starts");
+        p.mod_phase = true;
+        p.mod_phase_at = GetTickCount64();
     }
 }
 
@@ -437,7 +498,8 @@ int __fastcall recv_detour(void* self, int channel, void** out, int max)
     int n = channel == 0 && dup_enabled() ? dup_receive_ch0(self, out, max, &fw_recv) : fw_recv(self, channel, out, max);
     lat_on_received(channel, out, n);
     count_received(channel, out, n);
-    if (channel == 15) fw_poll(self);
+    if (channel == 15) fw_poll(self), mc_poll(self);
+    if (channel == 15) n = jc_receive(out, n, max); // join cancel: the server's disconnect notice after Cancel
     if (channel == 0 && out) {
         for (int i = 0; i < n; i++) {
             if (out[i]) playout_on_arrival(*reinterpret_cast<const int64_t*>(static_cast<const uint8_t*>(out[i]) + kMsgTimeReceived));
@@ -515,17 +577,6 @@ bool meter_world_locked(Peer* p, uint32_t size)
 {
     if (!p) return true;
     p->world_loading = true; // this piece is part of its world (piece 0 may still be on its way)
-    // At most this much of a joiner's world waits in Steam's queue, whatever the rates: more there can't be taken back
-    // and floods the first players in once the joiners are cut (a 25% overshoot piled up in a wave and kept pings at
-    // ~1 s after it). Steam's queue as tick() last saw it (200 ms old at most; written there without g_mutex: an aligned
-    // 64-bit value, read whole).
-    // Plus what was handed to Steam since then: the game's send loop runs every millisecond and put a whole 2.5 MB world
-    // into Steam's queue between two of tick()'s reads (live lab: 2 MB waiting per joiner, the bound never held).
-    // Half a second of Steam's rate, at least 256 KB: a fixed 256 KB per 200 ms read held one joiner to ~1.3 MB/s (a lone
-    // guest's 10 MB world 10.6 s instead of 5.4 on a 4 MB/s upload).
-    // Only while someone is in the game (room > 0). With nobody in the game nobody feels the queue: the joiners go as
-    // the game sends them, as in vanilla (bounding them then counted their tick updates too and slowed a whole wave far
-    // behind vanilla).
     const int64_t room = g_join_rate_bps.load(std::memory_order_relaxed);
     if (room <= 0) { // not metered: Steam's rate and the controller decide, as for any transfer
         p->world_bucket = false;
@@ -667,15 +718,26 @@ void log_compress()
           100.0 * double(o6) / double(in), double(u6) / double(n));
 }
 
+// Unreliable sends (the 1.15.28 pose stream) by Steam's answer: sent, ignored (Steam dropped a no-delay message it
+// couldn't send soon), limit exceeded, other. For pose_first.cpp's 30 s line.
+constexpr int kResultIgnored = 0x29;
+std::atomic<uint64_t> g_unreliable[4] = {};
+
 int __fastcall send_detour(void* self, const void* identity, const void* data, uint32_t size, int flags, int channel)
 {
-    if (g_pace_ms > 0 && channel >= 1 && channel <= 7 && identity && hold_bulk(identity, size)) {
+    const bool reliable = pose_first::holdable(flags);
+    if (reliable) js_sent(identity, channel, data, size); // join status: the connect message, the mod request
+    if (reliable) jc_sent(identity, channel, data, size); // join cancel: the server a join goes to
+    ft_sent(identity, channel, data, size);     // fast ticket: a connection starting gets its auth ticket asked ahead
+    // A joining client: the game's mod request waits while the server's Workshop mods come from Steam (mod_cache.cpp).
+    if (reliable && mc_hold_send(channel, data, size)) return kResultLimitExceeded;
+    if (g_pace_ms > 0 && reliable && channel >= 1 && channel <= 7 && identity && hold_bulk(identity, size)) {
         std::lock_guard lock(g_mutex);
         if (Peer* p = find_peer_locked(identity)) p->held++;
         return kResultLimitExceeded; // the game keeps it queued and retries on its next loop
     }
     bool join_data = false; // a joiner's own data after its world, through its meter (counted for its queue bound)
-    if (identity && ((channel >= 1 && channel <= 7) || channel == 0)) {
+    if (identity && reliable && ((channel >= 1 && channel <= 7) || channel == 0)) {
         std::lock_guard lock(g_mutex);
         Peer* p = find_peer_locked(identity);
         bool small = channel != 0 || size < 8;
@@ -685,10 +747,21 @@ int __fastcall send_detour(void* self, const void* identity, const void* data, u
             small = total < kWorldBlob;
         }
         if (p && small && p->world_loading && p->world_sent_all && !p->world_done) {
+            // Its tick updates the game held behind the world: a few times the live rate, so its game fast-forwards a
+            // few ticks a frame instead of 10 a frame at its catch-up cap (catchup_pace.h).
+            const uint32_t ticks = channel == 0 ? catchup_pace::messages_in(static_cast<const uint8_t*>(data), size) : 0;
+            const double now = now_ms_precise();
+            if (ticks && !p->catchup.can(now, ticks, g_catchup_multiple, kCatchupBurst)) {
+                p->held++;
+                p->catchup_paced++;
+                p->catchup_held_at = GetTickCount64(); // still catching up: not in the game yet
+                return kResultLimitExceeded;
+            }
             if (!joiner_data_ok_locked(p, size)) {
                 p->held++;
                 return kResultLimitExceeded;
             }
+            if (ticks) p->catchup.commit(ticks, g_catchup_multiple, kCatchupBurst);
             join_data = g_join_rate_bps.load(std::memory_order_relaxed) > 0;
         }
     }
@@ -735,6 +808,7 @@ int __fastcall send_detour(void* self, const void* identity, const void* data, u
     const int r = fast ? g_orig_send(self, identity, packed.data(), uint32_t(packed.size()), flags, kFastWorldChannel)
                        : g_orig_send(self, identity, data, size, flags, channel);
     const uint32_t sent = fast ? uint32_t(packed.size()) : size;
+    if (!reliable) g_unreliable[r == kResultOK ? 0 : r == kResultIgnored ? 1 : r == kResultLimitExceeded ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
     if (r == kResultOK && identity) {
         {
             std::lock_guard lock(g_mutex);
@@ -744,7 +818,8 @@ int __fastcall send_detour(void* self, const void* identity, const void* data, u
                     uint32_t piece = 0;
                     memcpy(&piece, data, 4);
                     if (piece == 0) {
-                        p->world_sent = 0, p->world_sent_all = false, p->world_loading = true;
+                        p->world_sent = 0, p->world_sent_all = false, p->world_loading = true, p->mod_phase = false;
+                        p->catchup.reset(), p->catchup_paced = 0;
                         swlog("net: a player's world download starts: %u KB, %s (join slots %d, joiners metered at %lld KB/s in all)",
                               blob / 1024, fast ? "fast (packed, channel 12)" : "as the game sends it", g_join_slots,
                               static_cast<long long>(g_join_rate_bps.load(std::memory_order_relaxed) / 1024));
@@ -770,7 +845,7 @@ int __fastcall send_detour(void* self, const void* identity, const void* data, u
                 if (ch >= 0 && ch < 16) p->out_n[ch]++, p->out_b[ch] += sent;
             }
         }
-        if (fw_on() && !dedicated_server()) {
+        if ((fw_on() || mc_on()) && !dedicated_server()) {
             bool due = false;
             {
                 std::lock_guard lock(g_mutex);
@@ -786,7 +861,7 @@ int __fastcall send_detour(void* self, const void* identity, const void* data, u
                     }
                 }
             }
-            if (due) fw_on_connect(self, identity, &counted_send);
+            if (due) fw_on_connect(self, identity, &counted_send), mc_on_connect(self, identity, &counted_send);
         }
         if (channel == 0) lat_on_ch0_send();
         if (channel == 0 && !fast && g_measure_compress && data) sample_compress(data, size);
@@ -856,6 +931,8 @@ int g_sharing_peers = 0;    // peers that got traffic in the last window: the ca
 // Connected players not loading their world (last window). With none, nobody feels the upload's queue: no cap, the
 // joiners download at full speed (vanilla's speed; its queue only costs loading players, who aren't playing yet).
 int g_playing = 1;
+std::atomic<int> g_playing_pub{0};       // the same, for mod_cache.cpp's lanes
+std::atomic<double> g_total_cap_pub{0};  // g_total_cap, for the lanes
 bool g_shared_congested = false; // last window: several players held up by the shared upload
 int g_playing_before = 1;
 bool g_congested_hist[5] = {}; // the last windows: refused sends or a player's ping well over its minimum
@@ -891,9 +968,6 @@ double tick_need()
     return v[n / 2];
 }
 
-// The lowest rate the share gives a connection: its tick updates and a fifth more (it only binds when the upload is
-// tight, and then ticks come first), below min_rate_kb when the upload can't carry every connection at that. At min_rate_kb, 8 lab players on 420 KB/s put 8 x 32 KB/s x 2 on the wire: the
-// queue never drained, every window stayed full and the cap fell to its floor with pings at ~1 s for minutes.
 double share_floor()
 {
     const double t = tick_need();
@@ -925,6 +999,7 @@ double upload_share()
 bool g_per_player = true;
 bool g_per_player_now = false; // push_rate: the last rates were set per player (joiners held to the room on their own)
 bool g_per_player_logged = false;
+int g_own_rate_refused = 0; // in a row, by whichever connection
 
 void set_own_rate(Peer& p, int index, double want, double global)
 {
@@ -949,10 +1024,18 @@ void set_own_rate(Peer& p, int index, double want, double global)
         if (p.own_rate == 0) swlog("net peer%d: own send rate %.0f KB/s (global %.0f)", index + 1, want / 1024, global / 1024);
         p.own_rate = want;
         p.win_own_changed = true;
-    } else {
-        swlog("net peer%d: setting its own send rate FAILED: per-player rates off", index + 1);
-        g_per_player = false;
+        g_own_rate_refused = 0;
+        return;
     }
+    g_set_cfg(g_utils, kCfgSendRateMin, 4, intptr_t(p.conn), 1, nullptr);
+    g_set_cfg(g_utils, kCfgSendRateMax, 4, intptr_t(p.conn), 1, nullptr);
+    p.conn = 0;
+    p.own_rate = 0;
+    if (++g_own_rate_refused >= 8) {
+        swlog("net peer%d: Steam refuses every player's own send rate: per-player rates off", index + 1);
+        g_per_player = false;
+    } else
+        swlog("net peer%d: Steam refused its own send rate (its connection is gone?); looked for again", index + 1);
 }
 
 // What each peer should get (0: the global rate); false when a peer that needs its own rate has no checked connection.
@@ -1045,12 +1128,6 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
     g_peak_hist[g_peak_next] = total;
     g_peak_next = (g_peak_next + 1) % 60;
     if (!g_upload_control) return;
-    // The first player of a wave is in the game: the cap protects it from now on. While everyone loaded there was none
-    // and the upload ran full, so what it just carried is the upload: the cap starts at 90% of that (an old cap left the
-    // live lab's upload 40% empty with 5 players still loading), and the queue they left drains first.
-    // Only where the upload is shared and was congested in the last windows: otherwise "what it carried" is just
-    // what one player's transfer used (a lone guest's join set a cap of ~400 KB/s on a 4 MB/s upload; a client could
-    // set and save one).
     bool congested_lately = false;
     for (bool c : g_congested_hist) congested_lately = congested_lately || c;
     if (g_playing > 0 && g_playing_before == 0 && g_total_fixed <= 0 && g_sharing_peers >= 2 && congested_lately) {
@@ -1070,6 +1147,8 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
         }
     }
     g_playing_before = g_playing;
+    g_playing_pub.store(g_playing, std::memory_order_relaxed);
+    g_total_cap_pub.store(g_total_cap, std::memory_order_relaxed);
     {
         double jr = 0; // all joiners together, payload bytes/s
         if (g_playing > 0 && g_total_cap > 0) {
@@ -1107,10 +1186,6 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
     const bool refused = blocks >= kBlocksPerWindow;
     // At least two peers, and most of them: one player's own queue (its Wi-Fi, its downlink) is not the host's upload.
     const bool shared_ping = inflated >= 2 && inflated * 2 >= with_ping;
-    // Ours only while someone has a backlog and the host sends at least half of what it carries.
-    // Against what we really sent lately, not the cap alone: when the upload shrinks under a cap learnt on a better link
-    // (another server starts, a remembered cap, the lab going 4200 -> 420 KB/s), the host never again sent half the cap,
-    // so no window was ever "ours" and the cap stayed at 3554 KB/s with pings at ~850 ms.
     const double reference = g_total_cap > 0 ? std::min(g_total_cap, peak) : peak;
     // Or most players have downloads waiting: then the queue is ours whatever the totals say (a burst into a deep
     // buffer read 871 KB/s for a moment on a 420 KB/s upload, and 420 was then under half of it: a full queue at 2.4 s
@@ -1131,9 +1206,6 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
     g_congested_hist[g_congested_next] = refused || inflated_any >= 1;
     g_congested_next = (g_congested_next + 1) % 5;
     const bool full = peers >= 2 && our_load && g_playing > 0 && (refused || shared_ping || alone_delayed);
-    // Learnt both ways while the upload keeps up: then it is the route's (the lab's doubled one included). In a full
-    // window Windows refused part of what Steam sent, so the figure can only be low: it may raise the factor, never
-    // lower it (the first wave after a start had no factor yet and stayed full for 40 s at 1 in the model).
     if (factor > 0 && g_steady_windows >= 2 && ((!full && !refused) || factor > g_wire_factor))
         g_wire_factor += 0.3 * (std::clamp(factor, 1.0, 4.0) - g_wire_factor);
     // For vehicle corrections: how far a typical player's ping rose (not the worst player's own queue).
@@ -1172,12 +1244,8 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
                 if (!growing) cut = false;
                 cap = 0.85 * g_total_cap;
             }
-            cap = std::max({floor_cap, cap, 0.5 * g_total_cap}); // one window never more than halves it
+            cap = std::max({floor_cap, cap, (refused ? 0.25 : 0.5) * g_total_cap});
         }
-        // Drain while the queue a recent cut left is still there (the ping falling from its peak doesn't mean it's gone:
-        // going back to the full share refilled it). Without a recent cut, only a delay that keeps growing is ours.
-        // (Ends as soon as the typical ping is back near its minimum: a fixed 10 windows at 0.7 left the live lab's
-        // upload at ~70% with 5 ms queued.)
         const bool queue_left = typical_ms < 0 || typical_ms > 25;
         g_draining = cut || growing || (g_last_cut_window && g_window_no - g_last_cut_window < 10 && queue_left);
         g_inflation_ms.store(g_draining ? delay : 0, std::memory_order_relaxed);
@@ -1197,11 +1265,14 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
         }
         char before[32] = "none";
         if (was > 0) snprintf(before, sizeof before, "%.0f KB/s", was / 1024);
+        const double each = std::max(upload_share(), share_floor());
+        char each_text[32] = "no limit"; // the share's "nobody busy" value is huge
+        if (each < 1e12) snprintf(each_text, sizeof each_text, "%.0f KB/s", each / 1024);
         swlog("net: upload full (%d of %d players' pings over their minimum, %d ms on average, up to %d; %d sends refused by "
               "Windows): all players together put %.0f KB/s on the wire (%.2fx the send rate); total capped at %.0f KB/s (was "
-              "%s), %.0f KB/s each for %d busy while the queue drains%s",
-              inflated, with_ping, avg_ms, worst_ms, blocks, total / 1024, g_wire_factor, cap / 1024, before,
-              std::max(upload_share(), share_floor()) / 1024, std::max(1, busy_recent()),
+              "%s), %s each for %d busy while the queue drains%s",
+              inflated, with_ping, avg_ms, worst_ms, blocks, total / 1024, g_wire_factor, cap / 1024, before, each_text,
+              std::max(1, busy_recent()),
               g_full_unlogged ? (" (" + std::to_string(g_full_unlogged) + " more cuts since the last line)").c_str() : "");
         g_last_full_log = now;
         g_full_unlogged = 0;
@@ -1244,8 +1315,6 @@ void upload_window(double total, double idle, int peers, int with_ping, int infl
         // Past it: every 10 windows, or every 5 when pings show a forming queue (the raise is then undone cheaply).
         const bool past = g_total_cap >= 0.95 * g_last_cut_cap;
         const int need = unknown ? 2 : !past ? 3 : 10;
-        // Far under where it last overran (a cut to the floor, a drain): back towards it by 15% a step, not 5% (the lab
-        // wave's cap took 80 s from 271 to 420 KB/s that way while the upload sat a third empty).
         const double step = g_total_cap < 0.85 * g_last_cut_cap ? 1.15 : 1.05;
         if (++g_clean_windows >= need) {
             const double old = g_total_cap;
@@ -1332,7 +1401,7 @@ void end_window()
             std::lock_guard lock(g_mutex);
             slot_wait = p.world_waiting && !p.world_active;
             // Just connected and no world yet: joining too (the world follows the handshake within seconds).
-            loading = p.world_loading || (!p.world_done && p.live_since && GetTickCount64() - p.live_since < 30000);
+            loading = p.world_loading || p.mod_phase || (!p.world_done && p.live_since && GetTickCount64() - p.live_since < 30000);
             world_now = p.world_loading;
         }
         const bool metered = world_now && g_join_rate_bps.load(std::memory_order_relaxed) > 0;
@@ -1563,7 +1632,7 @@ void tick(double dt)
         uint64_t added;
         uint32_t held;
         int64_t ch0_last;
-        bool world_wait = false, loading_t = false;
+        bool world_wait = false, loading_t = false, mod_phase = false;
         uint8_t id[kIdentitySize];
         {
             std::lock_guard lock(g_mutex); // a send may be reusing this slot for a new peer
@@ -1572,7 +1641,9 @@ void tick(double dt)
             held = p.held;
             ch0_last = p.ch0_last;
             world_wait = p.world_waiting && !p.world_active;
-            loading_t = p.world_loading || (!p.world_done && p.live_since && GetTickCount64() - p.live_since < 30000);
+            if (p.mod_phase && GetTickCount64() - p.mod_phase_at > 300000) p.mod_phase = false; // a download over 5 min: given up on
+            mod_phase = p.mod_phase;
+            loading_t = p.world_loading || mod_phase || (!p.world_done && p.live_since && GetTickCount64() - p.live_since < 30000);
             p.added = 0;
             p.held = 0;
             memcpy(id, p.id, kIdentitySize);
@@ -1589,6 +1660,7 @@ void tick(double dt)
             p.live_since = GetTickCount64();
             p.world_done = false;
             p.fw_announce_first = p.fw_announce_last = 0, p.ch15_logged = false; // a new connection: announce again
+            mc_new_connection(p.id);
         }
         if (!p.live) {
             if (was_live) {
@@ -1601,14 +1673,19 @@ void tick(double dt)
             p.have_last = p.in_transfer = false;
             {
                 std::lock_guard lock(g_mutex);
-                p.world_active = p.world_waiting = p.world_sent_all = p.world_loading = false; // gone: its slot is free
+                p.world_active = p.world_waiting = p.world_sent_all = p.world_loading = p.mod_phase = false; // gone: its slot is free
             }
             continue;
         }
         // Channel 0 from this peer (its inputs to the host / the host's ticks) silent for > kGapMs: it stopped
         // answering, and so did its acks. Unknown (no clock, nothing received yet) counts as answering.
-        if (g_now_usec && ch0_last && (g_now_usec(g_utils) - ch0_last) / 1000 > kGapMs) p.win_stalled = true;
+        // A player in its mod download sends the game nothing until its world (only its Steam acks): while Steam still has
+        // a ping and packets from it, it answers (stalled, every window of a 36 s download went unmeasured and the rate never
+        // left its start).
+        const bool acking = mod_phase && st.ping > 0 && st.in_packets > 0;
+        if (g_now_usec && ch0_last && (g_now_usec(g_utils) - ch0_last) / 1000 > kGapMs && !acking) p.win_stalled = true;
         p.st = st;
+        bool acked = p.have_last && st.sent_unacked_reliable < p.last_unacked && st.quality_local >= 0;
         int64_t queued = static_cast<int64_t>(st.pending_reliable) + st.pending_unreliable;
         int64_t outstanding = queued + st.sent_unacked_reliable;
         if (p.have_last) {
@@ -1659,6 +1736,11 @@ void tick(double dt)
                 if (p.world_sent_all && !catching_up && (st.pending_reliable < 64 * 1024 || now_ms - p.world_all_at > 60000)) {
                     p.world_active = false; // the next joiner's turn
                     p.world_waiting = false, p.world_loading = false, p.world_done = true;
+                    if (p.catchup_paced) { // once (this runs on every check while it stays in)
+                        swlog("net peer%d: in the game; its catch-up after the world went at %.0fx the live rate (%llu sends held for it)", i + 1,
+                              g_catchup_multiple, static_cast<unsigned long long>(p.catchup_paced));
+                        p.catchup_paced = 0;
+                    }
                 }
                 // A slot holder that sent nothing for 30 s (its game stalled) lets the others go first.
                 if (p.world_active && p.world_piece_at && now_ms - p.world_piece_at > 30000) p.world_active = false;
@@ -1681,6 +1763,10 @@ void tick(double dt)
         {
             std::lock_guard lock(g_mutex);
             p.world_queued_since = 0; // Steam's queue just read: it holds what was handed to it
+        }
+        if (acked) {
+            std::lock_guard lock(g_mutex);
+            p.inbound_at = GetTickCount64();
         }
         p.last_unacked = st.sent_unacked_reliable;
         p.held_window += held;
@@ -1893,6 +1979,15 @@ struct SteamRound {
     ~SteamRound() { ReleaseSRWLockExclusive(&g_round); }
 };
 
+// join_status.cpp's js_poll, from this thread inside a round: the Steam session state with that identity (0 none,
+// 1 connecting, 2 finding route, 3 connected, 4 closed by peer, 5 problem detected locally), -1 not known.
+int session_state_for_join(const void* identity)
+{
+    if (!g_get_info || !g_msgs) return -1;
+    RealTimeStatus st{};
+    return g_get_info(g_msgs, identity, nullptr, &st);
+}
+
 void stop_net_thread()
 {
     InterlockedExchange(&g_stopped, 1);
@@ -2028,6 +2123,8 @@ DWORD WINAPI net_thread(void*)
         if (hook_recv) g_vtable[1] = reinterpret_cast<void*>(&recv_detour);
         fw_init(g_utils, reinterpret_cast<void*>(GetProcAddress(api, "SteamAPI_ISteamNetworkingUtils_AllocateMessage")), g_orig_recv,
                 g_fast_world);
+        mc_init(g_orig_recv, &counted_send);
+        jc_init(g_utils, reinterpret_cast<void*>(GetProcAddress(api, "SteamAPI_ISteamNetworkingUtils_AllocateMessage")));
         InterlockedExchangePointer(static_cast<void**>(g_msgs), g_vtable);
         if (g_pace_ms > 0) {
             swlog("net: tick priority on: channels 1..7 wait in the game's queue while Steam holds > %d ms of sending "
@@ -2081,6 +2178,7 @@ DWORD WINAPI net_thread(void*)
             if (ticks % kTicksPerWindow == 0) end_window();
         }
         last = now;
+        js_poll(&session_state_for_join); // join status: a failed connection clears its text
         update_queue();
         log_gaps();
         if (ticks % 25 == 0) { // every 5 s
@@ -2115,6 +2213,7 @@ bool install()
     g_total_fixed = std::max(0, static_cast<int>(GetPrivateProfileIntW(L"net", L"upload_kb", 0, ini))) * 1024.0;
     if (g_total_fixed > 0) g_total_fixed = std::max(g_total_fixed, kMinTotal);
     g_pace_ms = std::max(0, static_cast<int>(GetPrivateProfileIntW(L"net", L"pace_ms", 40, ini)));
+    g_catchup_multiple = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"net", L"join_catchup_ticks", 3, ini)), 0, 20);
     g_nagle_us = static_cast<int>(GetPrivateProfileIntW(L"net", L"nagle_us", 0, ini));
     g_mtu = static_cast<int>(GetPrivateProfileIntW(L"net", L"mtu_packet_size", 1200, ini));
     if (g_mtu > 0) g_mtu = std::clamp(g_mtu, 576, 1300);
@@ -2126,6 +2225,7 @@ bool install()
     WideCharToMultiByte(CP_UTF8, 0, stun, -1, g_stun, sizeof g_stun, nullptr, nullptr);
     g_redundancy = GetPrivateProfileIntW(L"net", L"redundancy", 1, ini) != 0;
     g_fast_world = GetPrivateProfileIntW(L"net", L"fast_world", 1, ini) != 0;
+    g_mod_download_join = GetPrivateProfileIntW(L"net", L"mod_download_join", 1, ini) != 0;
     g_log_channels = GetPrivateProfileIntW(L"mp", L"channels", 1, ini) != 0;
     g_measure_compress = GetPrivateProfileIntW(L"measure", L"tick_compress", 1, ini) != 0;
     if (g_rate_control && g_fixed_rate_kb > 0) {
@@ -2150,6 +2250,32 @@ uint64_t net_bulk_received() { return g_bulk_in.load(std::memory_order_relaxed);
 int net_send_queue_ms() { return g_queue_ms.load(std::memory_order_relaxed); }
 int net_send_queue_playing_ms() { return g_queue_playing_ms.load(std::memory_order_relaxed); }
 int net_play_over_ms() { return g_play_over_pub.load(std::memory_order_relaxed); }
+int net_peer_silent_ms(uint64_t steam_id)
+{
+    std::lock_guard lock(g_mutex);
+    for (const Peer& p : g_peers) {
+        int32_t type = 0;
+        uint64_t id = 0;
+        memcpy(&type, p.id, 4), memcpy(&id, p.id + 8, 8);
+        if (!p.used || type != 16 || id != steam_id) continue;
+        const ULONGLONG at = p.inbound_at;
+        return at ? int(std::min<ULONGLONG>(GetTickCount64() - at, 3600000)) : -1;
+    }
+    return -1;
+}
+
+
+LaneBudget net_lane_budget()
+{
+    LaneBudget b;
+    b.playing = g_playing_pub.load(std::memory_order_relaxed);
+    b.room_bps = double(g_join_rate_bps.load(std::memory_order_relaxed));
+    b.play_over_ms = g_play_over_pub.load(std::memory_order_relaxed);
+    b.total_cap = g_total_cap_pub.load(std::memory_order_relaxed);
+    return b;
+}
+void* net_sockets() { return g_sockets; }
+bool net_set_conn_int(uint32_t conn, int id, int32_t value) { return g_set_conn && g_utils && g_set_conn(g_utils, conn, id, value); }
 int net_player_over_ms(uint64_t steam_id)
 {
     std::lock_guard lock(g_player_over_mu);
@@ -2157,4 +2283,9 @@ int net_player_over_ms(uint64_t steam_id)
     for (const auto& p : g_player_over)
         if (p.steam_id == steam_id) return p.over_ms;
     return -1;
+}
+
+void take_unreliable_sends(uint64_t out[4])
+{
+    for (int i = 0; i < 4; i++) out[i] = g_unreliable[i].exchange(0, std::memory_order_relaxed);
 }

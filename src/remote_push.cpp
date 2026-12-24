@@ -146,7 +146,7 @@ void __fastcall set_transform_detour(uint8_t* character, uint8_t* scene, const d
         g_orig(character, scene, pos);
         return;
     }
-    alignas(16) double shown[4] = {}; // like the game's own pose (set-transform reads it with movups, but match it anyway)
+    alignas(16) double shown[4] = {};
     memcpy(shown, pos, sizeof shown);
     if (g_smooth_on) {
         std::lock_guard lock(g_mu);

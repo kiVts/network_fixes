@@ -413,9 +413,6 @@ uintptr_t relative_target(const uint8_t* displacement)
     return reinterpret_cast<uintptr_t>(displacement + sizeof relative) + relative;
 }
 
-// The add-vehicle branch, identified by its event fields and repeated use of the same manager; the manager displacement
-// is read from the game's own instructions. Two compiles: the original build's (event in r12, game in r13, the handler's
-// 3rd argument in r15) and 1.15.28's (event r13, game r12, 3rd argument r14). Offsets into the match per form.
 struct AnnouncementForm {
     const char* add;
     size_t add_n, call1, lea_r8, lea_r8_n, id2, call2, queue, id3, call3;
@@ -460,7 +457,7 @@ uint32_t event_type_at(const uint8_t* image, const uint8_t* fn, const uint8_t* e
     for (const uint8_t* p = fn; p < fn + 0x200 && end - p >= 37; ++p) {
         if (memcmp(p, "\xff\xc9\x81\xf9", 4) || p[8] != 0x0f || p[9] != 0x87 || memcmp(p + 14, "\x48\x63\xc9\x4c\x8d", 5))
             continue;
-        const uint8_t reg = p[19]; // 0x0d r9, 0x15 r10
+        const uint8_t reg = p[19];
         if ((reg != 0x0d && reg != 0x15) || p[24] != 0x41 || p[25] != 0x8b || p[26] != 0x94 ||
             p[27] != (reg == 0x0d ? 0x89 : 0x8a) || p[32] != 0x49 || p[33] != 0x03 || p[34] != (reg == 0x0d ? 0xd1 : 0xd2) ||
             p[35] != 0xff || p[36] != 0xe2)

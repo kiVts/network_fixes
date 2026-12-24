@@ -262,7 +262,6 @@ const uint8_t* find_player(const uint8_t* session, uint16_t peer)
 
 // --- install ----------------------------------------------------------------------------------------------------
 
-// A switch over the type at [reg+8] whose default takes type 0: `mov e?x,[r+8]; dec; cmp imm8; ja rel32`.
 bool switch_skips_type0(uintptr_t fn, size_t window)
 {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);

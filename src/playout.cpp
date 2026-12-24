@@ -4,6 +4,8 @@
 #include "game.h"
 #include "net_shared.h"
 #include "ride_through.h"
+#include "sdk.h"
+#include "sim_priority.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -20,11 +22,9 @@ uint8_t* loop_spin_find(void (*loop_begin)(void*), const char** why); // loop_sp
 namespace {
 
 constexpr uintptr_t kCatchUp = 0x1408686c0, kClientSend = 0x14023e590, kClockMs = 0x140174f60;
-constexpr uint32_t kLastTick = 0xce490, kQueueCount = 0xce300, kServerStep = 0xce3b0; // original build (game_field keys)
+constexpr uint32_t kLastTick = 0xce490, kQueueCount = 0xce300, kServerStep = 0xce3b0;
 constexpr uint32_t kTargetField = 0xce3d0, kGameTarget = 4;
 uint32_t g_off_target = 0; // 0: the constant form (nothing to check)
-// Where they are on the running build: game_field() at install (the part is off when one isn't known). They start at the
-// original build's offsets for the model tests, which never install.
 uint32_t g_off_last_tick = kLastTick, g_off_queue = kQueueCount, g_off_step = kServerStep;
 constexpr uint32_t kBacklogTicks = 14; // above this the game's own fast catch-up plays
 constexpr double kBehindTicks = 2;     // this far above the target: catching up (a tick every loop, shorter loops)
@@ -50,15 +50,8 @@ int g_min_ticks = 1;
 double g_max_ms = 50;
 int g_max_per_update = 2; // ticks one update may play (the queue keeps the rest)
 
-// --- catching up by shorter loops (two-tick lock) ------------------------------------------
-// The game's update loop spins until 16 ms have passed since it started (CALL clock; SUB EAX,start; CMP EAX,0x10; JB:
-// sdk resolve kResolveUpdateLoop). With one tick per loop a client can only keep up, never gain on the host's 16 ms
-// ticks; it caught up by playing two or ten in one loop (31 or 5-10 updates/s). While the queue is behind, the
-// spin's 0x10 becomes catchup_spin_ms: loops of one tick run as fast as their work allows (60-75 a second), and the
-// queue drains one tick at a time. Back to 16 as soon as it isn't behind, and on every loop no client decision came
-// for 200 ms (the session ended, a menu): singleplayer never runs with a changed spin.
 int g_catch_spin_ms = 13;      // [net] catchup_spin_ms (0 = off)
-uint8_t* g_spin_imm = nullptr; // the spin's CMP EAX,imm8
+uint8_t* g_spin_imm = nullptr;
 int g_spin_ms = 16;            // as it is now
 DWORD g_spin_wanted_at = 0;    // last decide() that wanted it short (GetTickCount)
 int g_want_spin = 0;           // this decide(): the spin it wants (0 = the game's 16)
@@ -67,10 +60,72 @@ uint64_t g_short_updates = 0;  // updates played with the short spin (log window
 bool g_pace_slow = true;
 constexpr int kMaxPaceSpinMs = 40; // a host under 25 ticks/s: loops of 40 ms, the rest as before
 uint64_t g_paced_updates = 0;      // updates played with a stretched spin (log window)
-// The game catch-up's ticks-per-update cap (header, "CPU-bound client"): the imm of `mov r15d, 10` after its formula.
 uint8_t* g_cap_imm = nullptr;
 int g_cap = 10;                  // as it is now
 int g_catch_max_ticks = 1;       // [net] catchup_max_ticks (10 = the game's)
+int g_elastic_ticks = 2;         // [net] elastic_ticks (1 = never more than the rules above)
+using ElasticFn = uint32_t(__cdecl*)();
+std::atomic<ElasticFn> g_elastic_fn{nullptr}; // looked up from the update and network threads
+std::atomic<DWORD> g_elastic_looked{0};
+uint64_t g_elastic_updates = 0, g_elastic_ticks_played = 0;
+std::atomic<uint32_t> g_update_ticks{0}; // the ticks this update plays when playout steers it (0: unknown / the game's)
+bool g_elastic_update = false;            // elastic_now() once per update (decide()): the plan and the cap agree
+// While this PC batches (an elastic update of 2+ ticks within the last 2 s) the render thread runs one priority step up
+// ([net] elastic_render_boost, default 1): on 2 logical processors a batch's longer update otherwise starves it (the
+// render thread never waits for the update thread: it redraws the last state, but it has to get the CPU).
+std::atomic<uint64_t> g_elastic_last_ms{0};
+bool g_elastic_boost = true;
+bool g_elastic_slack = true; // [net] elastic_report_slack: the backlog report leaves out what batching absorbs
+int g_elastic_fps = 90;      // [net] elastic_fps_cap (0 = no cap; 60 gave the same world speed with rougher frames)
+bool g_el_boosted = false;   // render thread
+int g_el_prio_before = THREAD_PRIORITY_NORMAL;
+int64_t g_el_last_us = 0;
+HANDLE g_el_timer = nullptr;
+LARGE_INTEGER g_el_freq{};
+void elastic_hold_frame()
+{
+    if (g_elastic_fps <= 0) return;
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    const int64_t now = int64_t(double(c.QuadPart) * 1e6 / double(g_el_freq.QuadPart));
+    const int64_t w = sim_priority::wait_us(now, g_el_last_us, 1000000 / g_elastic_fps);
+    if (w <= 0) return;
+    LARGE_INTEGER due;
+    due.QuadPart = -w * 10;
+    if (g_el_timer && SetWaitableTimer(g_el_timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(g_el_timer, DWORD(w / 1000 + 50));
+    else Sleep(DWORD((w + 999) / 1000));
+}
+void elastic_on_present(void*, void*)
+{
+    const uint64_t last = g_elastic_last_ms.load(std::memory_order_relaxed);
+    const bool want = last && GetTickCount64() - last < 2000;
+    if (want && g_el_boosted) elastic_hold_frame();
+    if (!want) g_el_last_us = 0;
+    if (want == g_el_boosted) return;
+    HANDLE self = GetCurrentThread(); // only from the thread's own priority, and back to it: never over another choice
+    if (want) {
+        g_el_prio_before = GetThreadPriority(self);
+        if (g_el_prio_before == THREAD_PRIORITY_NORMAL && SetThreadPriority(self, THREAD_PRIORITY_ABOVE_NORMAL)) g_el_boosted = true;
+    } else {
+        if (GetThreadPriority(self) == THREAD_PRIORITY_ABOVE_NORMAL) SetThreadPriority(self, g_el_prio_before);
+        g_el_boosted = false;
+    }
+}
+bool elastic_now()
+{
+    if (g_elastic_ticks <= 1) return false;
+    ElasticFn fn = g_elastic_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        const DWORD now = GetTickCount(), looked = g_elastic_looked.load(std::memory_order_relaxed);
+        if (looked && now - looked < 5000) return false;
+        g_elastic_looked.store(now, std::memory_order_relaxed);
+        if (HMODULE m = GetModuleHandleW(L"physics_fixes.dll"))
+            fn = reinterpret_cast<ElasticFn>(GetProcAddress(m, "swml_elastic_v1"));
+        if (!fn) return false;
+        g_elastic_fn.store(fn, std::memory_order_release);
+    }
+    return fn() != 0;
+}
 DWORD g_update_tid = 0;          // the update loop's thread (loop-begin event)
 uint64_t g_capped_updates = 0;   // game catch-up updates with the cap lowered (log window)
 
@@ -103,9 +158,6 @@ void set_cap(int k)
     FlushInstructionCache(GetCurrentProcess(), g_cap_imm, 1);
 }
 
-// The spin's imm8 still sits in `cmp eax, imm8; jb` (83 F8 imm 72) with a value this file writes: checked before every
-// write, as the cap is (loop_spin.cpp checked it only at install; a part patching that cmp later would get its bytes
-// overwritten).
 bool spin_imm_valid(const uint8_t* imm)
 {
     if (!imm) return false;
@@ -183,7 +235,7 @@ double qpc_ms(LONGLONG a, LONGLONG b) { return double(b - a) * 1000.0 / double(g
 
 constexpr uintptr_t kApply = 0x14085aeb0, kPop = 0x140898b30, kNew = 0x140958c28, kAlignedMalloc = 0x1409b2d6c,
                     kIsHostByte = 0x140ceb6ff;
-constexpr uint32_t kTickNo = 0x33c;                       // p4 (the session): the tick being played; original build
+constexpr uint32_t kTickNo = 0x33c;
 uint32_t g_off_tick_no = kTickNo;                         // on the running build (game_field "session", install_ride)
 constexpr uint32_t kEntryTick = 0x10, kEntryEvents = 0x18, kEntrySize = 0x30;
 constexpr uint32_t kRingCap = 0x8, kRingHead = 0xc, kRingCount = 0x10; // the queue ring: data +0
@@ -201,12 +253,13 @@ bool g_ride = false;        // [net] ride_through and everything it needs bound
 int g_ride_max_ms = 2000, g_ride_alone_ms = 150;
 uintptr_t g_ring_off = 0;
 thread_local U tl_p2 = 0, tl_p3 = 0, tl_p4 = 0; // the running catch-up's arguments
-U g_apply_a4 = 0;           // apply's 4th argument less the game object, from the game's own calls (0xce5c8 on the original
+U g_apply_a4 = 0;
                             // build): an offset, so a game object from an earlier session is never passed on
 uint8_t g_entry_head[kEntryEvents]{};
 bool g_have_head = false;
 bool g_ticks_valid = false;
 uint32_t g_real = 0, g_sim = 0; // newest host tick applied, newest tick simulated (ahead of g_real while riding)
+std::atomic<uint32_t> g_host_tick_seen{0}; // newest real host tick applied, for any thread (sim_priority.cpp)
 uint64_t g_real_count = 0;
 LONGLONG g_last_real_qpc = 0, g_last_call_qpc = 0;
 U g_synthetic[16]{};        // borrowed updates made in this call
@@ -270,6 +323,7 @@ void note_applied(uint32_t t, bool synthetic, LONGLONG now)
         g_sim = t;
         return;
     }
+    g_host_tick_seen.store(t, std::memory_order_relaxed);
     if (!g_ticks_valid || t + 1000 < g_real || t > g_sim + 100000) {
         if (g_ticks_valid) ride_reset("tick numbers jumped");
         g_ticks_valid = true;
@@ -459,6 +513,12 @@ void log_window(LONGLONG now)
 {
     double span = qpc_ms(g_win_start, now);
     if (span < 10000) return;
+    if (g_elastic_updates) {
+        swlog("playout elastic 10s: %llu updates played 2+ ticks (%.1f ticks each, at most %d)%s",
+              static_cast<unsigned long long>(g_elastic_updates), double(g_elastic_ticks_played) / double(g_elastic_updates),
+              g_elastic_ticks, g_el_boosted ? "; render thread raised" : "");
+        g_elastic_updates = g_elastic_ticks_played = 0;
+    }
     if (g_calls > 0) {
         swlog("playout 10s (%s): target %.0f ticks (jitter p80 %.1f ms, server tick %.1f ms)  depth avg %.1f min %u max %u  "
               "frozen %llu times / %.0f ms (%llu short)  speed %.2f..%.2f  game catch-up %llu calls  floor +%d  host stalls %llu  catching up by shorter loops %llu updates (spin %d ms)  paced to a slow host %llu updates  game catch-up capped at %d tick(s) %llu updates",
@@ -561,6 +621,8 @@ bool ride_borrow(LONGLONG now, double dt, double tick_ms, uint32_t debt)
 void decide_inner();
 void decide()
 {
+    g_update_ticks.store(0, std::memory_order_relaxed); // every path: an update playout doesn't plan says nothing
+    g_elastic_update = false;
     if (!g_game) return;
     if (g_off_target && *reinterpret_cast<const uint32_t*>(g_game + g_off_target) != kGameTarget) {
         static bool logged = false;
@@ -574,6 +636,7 @@ void decide()
         return;
     }
     g_want_spin = 0;
+    g_elastic_update = elastic_now();
     decide_inner();
     const int ms = g_want_spin ? g_want_spin : 16; // both wants are off when the spin wasn't found
     // The game's catch-up cap: lowered only for the update loop while playout steers (the render thread simulates
@@ -585,7 +648,8 @@ void decide()
             g_cap_imm = resolve_cap();
         }
     }
-    const int cap = g_on && g_catch_max_ticks < 10 && g_cap_imm && GetCurrentThreadId() == g_update_tid ? g_catch_max_ticks : 10;
+    const int capped = g_elastic_update ? std::max(g_catch_max_ticks, g_elastic_ticks) : g_catch_max_ticks;
+    const int cap = g_on && g_catch_max_ticks < 10 && g_cap_imm && GetCurrentThreadId() == g_update_tid ? capped : 10;
     if (ms != 16 || cap != 10) g_spin_wanted_at = GetTickCount();
     if (ms < 16) g_short_updates++;
     if (ms > 16) g_paced_updates++;
@@ -706,7 +770,9 @@ void decide_inner()
     double pace_ms = tick_ms + (std::min(tick_ms, kGameTickMs) - tick_ms) * stale;
     // Credit past what this update may play (a slow frame here) is dropped, not played at once: the queue keeps those
     // ticks. Two ticks in one update only while the queue is kTwoAboveTicks over the target: see "two-tick lock" above.
-    const uint32_t cap = double(n) >= g_target + kTwoAboveTicks ? uint32_t(g_max_per_update) : 1u;
+    const bool elastic = g_elastic_update;
+    const uint32_t two = double(n) >= g_target + kTwoAboveTicks ? uint32_t(g_max_per_update) : 1u;
+    const uint32_t cap = elastic && double(n) >= g_target + kBehindTicks ? std::max(uint32_t(g_elastic_ticks), two) : two;
     g_credit = std::min(g_credit + dt / pace_ms * rate, double(cap) + 0.999);
     const bool behind = g_on && double(n) >= g_target + kBehindTicks && g_catch_spin_ms;
     if (behind) { // catching up: a tick every loop, and the loop's spin shorter (above)
@@ -720,6 +786,11 @@ void decide_inner()
     int e = elapsed_for(k, n, &played);
     if (e < 0) return; // can't be expressed: leave this call to the game
     g_credit -= played;
+    g_update_ticks.store(played, std::memory_order_relaxed);
+    if (elastic && played >= 2) {
+        g_elastic_updates++, g_elastic_ticks_played += played;
+        if (g_period_ms > 1000.0 / 58.0) g_elastic_last_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    }
     // Slow host: this loop lasts until the next tick is due, so the next loop has one to play. +1 ms: the spin counts
     // whole milliseconds from a start read in whole milliseconds, so a loop can end up to 1 ms short of it. The credit
     // carries what a loop's length was off by, so the loops average the host's period exactly.
@@ -793,7 +864,6 @@ void install_spin()
 
 uint8_t* resolve_cap()
 {
-    // `div r9d; mov ecx, r14d` up to 1.15.28, `div r8d; mov ecx, edi` from then on
     static const uint8_t kBefore[] = {0x41, 0xF7, 0xF1, 0x41, 0x8B, 0xCE, 0x85, 0xC0, 0x0F, 0x45, 0xC8};
     static const uint8_t kBefore2[] = {0x41, 0xF7, 0xF0, 0x8B, 0xCF, 0x85, 0xC0, 0x0F, 0x45, 0xC8};
     static const uint8_t kAfter[] = {0x41, 0x3B, 0xCF, 0x44, 0x0F, 0x42, 0xF9};
@@ -823,9 +893,6 @@ uint8_t* resolve_cap()
     return hits == 1 ? found : nullptr;
 }
 
-// The formula's target depth in the catch-up's own code, read right after the queue count: `mov r11d, [rsi+count];
-// cmp r11d, 4` (the constant; g_off_target 0), or from 1.15.28 on `mov r9d, [rsi+count]; mov ecx, [rsi+target];
-// cmp r9d, ecx` with the target being the game field the net stats report (kTargetField). Exactly one of them.
 bool resolve_target()
 {
     const uint8_t* f = reinterpret_cast<const uint8_t*>(game_live_if_mapped(kCatchUp));
@@ -940,6 +1007,14 @@ bool install()
     g_pace_slow = GetPrivateProfileIntW(L"net", L"pace_slow_host", 1, ini) != 0;
     if (g_catch_spin_ms || g_pace_slow) install_spin();
     g_catch_max_ticks = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"net", L"catchup_max_ticks", 1, ini)), 1, 10);
+    g_elastic_ticks = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"net", L"elastic_ticks", 2, ini)), 1, 8);
+    g_elastic_boost = GetPrivateProfileIntW(L"net", L"elastic_render_boost", 1, ini) != 0;
+    g_elastic_fps = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"net", L"elastic_fps_cap", 90, ini)), 0, 240);
+    g_elastic_slack = GetPrivateProfileIntW(L"net", L"elastic_report_slack", 1, ini) != 0;
+    QueryPerformanceFrequency(&g_el_freq);
+    g_el_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!g_el_timer) g_el_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    if (g_elastic_ticks > 1 && g_elastic_boost) swml()->on_present(swml_self(), &elastic_on_present, nullptr);
     if (g_catch_max_ticks < 10) install_cap();
     QueryPerformanceFrequency(&g_freq);
     g_arrivals.reserve(kWindow);
@@ -964,6 +1039,12 @@ bool playout_wants_arrivals() { return g_clock != nullptr; }
 
 bool playout_ride_ready() { return g_ride; }
 
+bool playout_host_tick(uint32_t& tick)
+{
+    tick = g_host_tick_seen.load(std::memory_order_relaxed);
+    return tick != 0;
+}
+
 bool playout_ride_ticks(uint32_t& newest_real, uint32_t& last_simulated)
 {
     if (!g_ride || !g_ticks_valid) return false;
@@ -985,6 +1066,11 @@ bool playout_client_depth(int& depth)
     if (!at || GetTickCount() - at > 1000) return false;
     depth = g_report_depth.load(std::memory_order_relaxed);
     return depth >= 0;
+}
+
+int playout_elastic_slack()
+{
+    return g_elastic_slack && elastic_now() ? int(kBehindTicks) * (g_elastic_ticks - 1) : 0;
 }
 
 // For mp_watch.cpp: host updates handed to the game since the last call, and the longest gap between two (Steam's
@@ -1013,4 +1099,11 @@ void playout_on_arrival(int64_t usec)
         g_arr_next = (g_arr_next + 1) % kWindow;
     }
     g_arr_total++;
+}
+
+// Physics Fixes (catchup_skip.cpp, elastic client): how many host ticks the update now running plays, when playout
+// steers it (0 when the game's own catch-up decides). Read on the update thread inside that update.
+extern "C" __declspec(dllexport) uint32_t __cdecl swml_playout_update_ticks_v1()
+{
+    return g_update_ticks.load(std::memory_order_relaxed);
 }

@@ -187,11 +187,8 @@ bool contract(uintptr_t address, const uint8_t* bytes, size_t size)
 bool aim_trace_install()
 {
     if (!GetPrivateProfileIntW(L"capture",L"enabled",0,settings_ini()) && !GetPrivateProfileIntW(L"aim_trace",L"enabled",0,settings_ini())) return false;
-    // Deliberately limited to actual-PE-verified layouts. Future builds fail closed
-    // even if a generic function signature happens to continue matching.
-    if (game_build()!=0x6a9a9e20 && game_build()!=0x6ae31989 && game_build()!=0x6afb81d6 && game_build()!=0x6b0b0b98) {
-        swlog("aim trace: unavailable (build %x has no verified field contract)",game_build()); return false;
-    }
+    // Any build whose camera tick and vehicle loop still hold the field contract below (the instructions that read the
+    // fields this trace reads), whatever its build number; anything else fails closed.
     g_camera=native_find_vtable("c_scene_vehicle_component_camera");
     uintptr_t tick=g_camera?rd<uintptr_t>(g_camera+107*8):0;
     uintptr_t loop=game_live_if_mapped(0x140549240);

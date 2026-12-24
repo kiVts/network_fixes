@@ -26,7 +26,6 @@ constexpr DWORD kEveryMs = 5000;
 using Send_t = void(__fastcall*)(void* session);
 using Write_t = void(__fastcall*)(void* message, void* stream);
 Send_t g_orig = nullptr;
-// On the running build (install); the original build's for the tests. 0: that ring isn't sent on this build.
 size_t g_players_off = kPlayers, g_local_off = kPlayerLocal, g_ring_off[kChannels] = {kRingTicks, kRingEvents, 0};
 
 struct Stream {
@@ -158,9 +157,6 @@ void __fastcall send_detour(void* session)
     maybe_log();
 }
 
-// The ring the send function serializes after the events ring (1.15.28: the vehicle transform stream), from its code:
-// `lea rcx, [rbx + ring]` per ring, the third one a ring's size after the events ring. 0 when it isn't there (older
-// builds send two rings).
 size_t stream_ring(uintptr_t send)
 {
     uintptr_t begin = 0, end = 0;
@@ -169,7 +165,7 @@ size_t stream_ring(uintptr_t send)
     const uint8_t* p = reinterpret_cast<const uint8_t*>(begin);
     bool saw_ticks = false, saw_events = false, saw_stream = false;
     for (size_t i = 0; i + 7 <= end - begin; ++i) {
-        if (p[i] != 0x48 || p[i + 1] != 0x8d || p[i + 2] != 0x8b) continue; // lea rcx, [rbx + disp32]
+        if (p[i] != 0x48 || p[i + 1] != 0x8d || p[i + 2] != 0x8b) continue;
         uint32_t d;
         memcpy(&d, p + i + 3, 4);
         saw_ticks |= d == ticks;

@@ -21,7 +21,6 @@ namespace {
 constexpr uintptr_t kOceanTick = 0x1402bc810;
 constexpr uintptr_t kOceanTickReturn = 0x1405ea0d6;
 constexpr uintptr_t kTornadoLoad = 0x1402c198a;     // the tornado distance
-// movsd xmm2,[r15+8] / [r14+8] (1.15.28); cvtpd2ps xmm2,xmm2. Byte 4 is the ModRM (base register), byte 5 the disp8.
 constexpr uint8_t kTornadoBytes[] = {0xf2, 0x41, 0x0f, 0x10, 0x57, 0x08, 0x66, 0x0f, 0x5a, 0xd2};
 constexpr uint8_t kTornadoModRm[] = {0x57, 0x56};
 bool tornado_site(const uint8_t* p)

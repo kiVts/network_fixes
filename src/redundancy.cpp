@@ -42,6 +42,9 @@ constexpr uint8_t kPushCap2 = 16, kPushForce2 = 17;
 // host answers once a second with kRideHost (1 byte: bit 0 = it makes up its stalls now, i.e. every player in the game
 // rides through). Players still loading (no backlog report yet) don't count; a player without this mod always does.
 constexpr uint8_t kRideCap = 18, kRideHost = 19;
+constexpr uint8_t kP1Cap = 20, kP1Feed = 21;
+constexpr DWORD kP1CapEveryMs = 1000, kP1FreshMs = 3000;
+constexpr int kP1MaxChunks = 24; // per poll: physics_fixes queues a batch every 4 ticks
 constexpr DWORD kRideEveryMs = 1000, kRideFreshMs = 3000;
 constexpr DWORD kEnvStateEveryMs = 500, kEnvCapEveryMs = 1000, kEnvFreshMs = 3000, kEnvMemberMs = 60000;
 constexpr DWORD kPushCapEveryMs = 1000, kPushFreshMs = 3000;
@@ -136,6 +139,8 @@ struct Peer {
     std::atomic<DWORD> backlog_at{0};
     // distant AI logic: when this peer last said it runs it (kLodCap)
     std::atomic<DWORD> lod_cap_at{0};
+    std::atomic<DWORD> p1_cap_at{0}; // far logic feed: when this peer last said it takes it (kP1Cap)
+    std::atomic<uint32_t> p1_kinds{0}; // ... and the presentation kinds it takes (kP1Cap's u32; header-only: none)
     // shared sea state: when this peer last said it has it (kEnvCap); network thread only
     DWORD env_cap_at = 0;
     bool env_tornado = true; // ... and that it can follow the tornado fix (kEnvCap's byte; a header-only one: as before)
@@ -468,6 +473,111 @@ void lod_poll(void* self, Send_t send)
     }
 }
 
+// --- far logic feed (physics_fixes exports [client] p1; same pattern as the distant AI logic above) ------------------
+using P1Version_t = uint32_t(__cdecl*)();
+using P1Peers_t = void(__cdecl*)(int connected, int capable);
+using P1HostPayload_t = uint32_t(__cdecl*)(uint8_t* out, uint32_t cap);
+using P1ClientPayload_t = void(__cdecl*)(const uint8_t* data, uint32_t size);
+P1Version_t g_p1_version = nullptr;
+P1Peers_t g_p1_peers = nullptr;
+P1HostPayload_t g_p1_host = nullptr;
+P1ClientPayload_t g_p1_client = nullptr;
+// Presentation kinds (optional exports: a physics_fixes without them takes and sends only the gates feed).
+using PresKinds_t = uint32_t(__cdecl*)();                                         // client: kinds it takes
+using PresPeers_t = void(__cdecl*)(uint32_t taken);                               // host: kinds some fresh peer takes
+using PresHostPayload_t = uint32_t(__cdecl*)(uint8_t* out, uint32_t cap, uint32_t* kind); // host: next chunk, its kind bit
+PresKinds_t g_pres_kinds = nullptr;
+PresPeers_t g_pres_peers = nullptr;
+PresHostPayload_t g_pres_host = nullptr;
+DWORD g_p1_looked = 0, g_p1_cap_sent = 0;
+std::atomic<uint64_t> g_p1_chunks_out{0}, g_p1_chunks_in{0}, g_pres_chunks_out{0};
+
+bool p1_api()
+{
+    if (g_p1_version) return true;
+    DWORD now = GetTickCount();
+    if (g_p1_looked && now - g_p1_looked < 5000) return false;
+    g_p1_looked = now;
+    HMODULE m = GetModuleHandleW(L"physics_fixes.dll");
+    if (!m) return false;
+    auto v = reinterpret_cast<P1Version_t>(GetProcAddress(m, "swml_p1_net_version"));
+    auto pe = reinterpret_cast<P1Peers_t>(GetProcAddress(m, "swml_p1_net_peers"));
+    auto h = reinterpret_cast<P1HostPayload_t>(GetProcAddress(m, "swml_p1_net_host_payload"));
+    auto c = reinterpret_cast<P1ClientPayload_t>(GetProcAddress(m, "swml_p1_net_client_payload"));
+    if (!v || !pe || !h || !c) return false;
+    g_p1_peers = pe, g_p1_host = h, g_p1_client = c;
+    auto pk = reinterpret_cast<PresKinds_t>(GetProcAddress(m, "swml_pres_net_kinds"));
+    auto pp = reinterpret_cast<PresPeers_t>(GetProcAddress(m, "swml_pres_net_peers"));
+    auto ph = reinterpret_cast<PresHostPayload_t>(GetProcAddress(m, "swml_pres_net_host_payload"));
+    if (pk && pp && ph) g_pres_kinds = pk, g_pres_peers = pp, g_pres_host = ph;
+    g_p1_version = v;
+    swlog("net p1: physics_fixes far logic feed found (version %u: 1 client takes it, 2 host sends it, 3 both, 0 off)%s", v(),
+          g_pres_kinds ? "; presentation kinds too" : "");
+    return true;
+}
+
+// Every loop. Client (version bit 0): say once a second that we take the feed. Host (bit 1): report connected / capable
+// peers, and send every capable peer the chunks physics_fixes has queued (the same chunk to each).
+void p1_poll(void* self, Send_t send)
+{
+    if (!p1_api()) return;
+    const uint32_t v = g_p1_version();
+    DWORD now = GetTickCount();
+    std::lock_guard lock(g_peers_mu);
+    if ((v & 1) && now - g_p1_cap_sent >= kP1CapEveryMs) {
+        g_p1_cap_sent = now;
+        const uint32_t kinds = g_pres_kinds ? g_pres_kinds() : 0;
+        uint8_t cap[sizeof(Header) + 4];
+        for (auto& [k, p] : g_peers) {
+            if (!p->confirmed || !in_session(*p, now)) continue;
+            Header h{kMagic, kVersion, kP1Cap, 0, p->epoch};
+            memcpy(cap, &h, sizeof(h));
+            memcpy(cap + sizeof(h), &kinds, 4);
+            send(self, p->identity, cap, uint32_t(kinds ? sizeof(cap) : sizeof(h)), kSendUnreliableNoNagle, kChannel);
+        }
+    }
+    int connected = 0, capable = 0;
+    uint32_t taken = 0;
+    for (auto& [k, p] : g_peers) {
+        if (!p->last_send || now - p->last_send > kP1FreshMs) continue;
+        connected++;
+        DWORD at = p->p1_cap_at.load(std::memory_order_relaxed);
+        if (p->confirmed && at && now - at <= kP1FreshMs) capable++, taken |= p->p1_kinds.load(std::memory_order_relaxed);
+    }
+    g_p1_peers(connected, capable);
+    if (!(v & 2)) return;
+    if (g_pres_peers) g_pres_peers(taken);
+    uint8_t buf[kMaxPacket];
+    for (int c = 0; c < kP1MaxChunks; c++) {
+        uint32_t n = g_p1_host(buf + sizeof(Header), uint32_t(sizeof(buf) - sizeof(Header)));
+        if (!n || n > sizeof(buf) - sizeof(Header)) break;
+        for (auto& [k, p] : g_peers) {
+            DWORD at = p->p1_cap_at.load(std::memory_order_relaxed);
+            if (!p->confirmed || !in_session(*p, now) || !at || now - at > kP1FreshMs) continue;
+            Header h{kMagic, kVersion, kP1Feed, 0, p->epoch};
+            memcpy(buf, &h, sizeof(h));
+            send(self, p->identity, buf, uint32_t(sizeof(Header) + n), kSendUnreliableNoNagle, kChannel);
+            g_p1_chunks_out.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (!g_pres_host || !taken) return;
+    for (int c = 0; c < kP1MaxChunks; c++) {
+        uint32_t kind = 0;
+        uint32_t n = g_pres_host(buf + sizeof(Header), uint32_t(sizeof(buf) - sizeof(Header)), &kind);
+        if (!n || n > sizeof(buf) - sizeof(Header)) return;
+        if (!kind || (kind & (kind - 1))) continue; // one kind bit per chunk, never 0 (0 would reach every capable peer)
+        for (auto& [k, p] : g_peers) {
+            DWORD at = p->p1_cap_at.load(std::memory_order_relaxed);
+            if (!p->confirmed || !in_session(*p, now) || !at || now - at > kP1FreshMs) continue;
+            if (!(p->p1_kinds.load(std::memory_order_relaxed) & kind)) continue;
+            Header h{kMagic, kVersion, kP1Feed, 0, p->epoch};
+            memcpy(buf, &h, sizeof(h));
+            send(self, p->identity, buf, uint32_t(sizeof(Header) + n), kSendUnreliableNoNagle, kChannel);
+            g_pres_chunks_out.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 // Every loop: shared sea state / tornado fix (env_sync.cpp). Host: whether every connected player has it, and its
 // ocean wind target to those that do (2/s, 24 bytes). Client: "I have it" to the host (1/s, 12 bytes).
 DWORD g_env_sent = 0, g_env_cap_sent = 0, g_env_poll_at = 0;
@@ -693,6 +803,20 @@ void on_packet(void* self, const uint8_t* msg, Send_t send)
         lod_on_set(data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
         return;
     }
+    if (h.type == kP1Cap) {
+        uint32_t kinds = 0;
+        if (size >= int(sizeof(Header) + 4)) memcpy(&kinds, data + sizeof(Header), 4);
+        p.p1_kinds.store(kinds, std::memory_order_relaxed);
+        p.p1_cap_at.store(GetTickCount(), std::memory_order_relaxed);
+        return;
+    }
+    if (h.type == kP1Feed) {
+        if (p1_api() && (g_p1_version() & 1)) {
+            g_p1_chunks_in.fetch_add(1, std::memory_order_relaxed);
+            g_p1_client(data + sizeof(Header), uint32_t(size) - uint32_t(sizeof(Header)));
+        }
+        return;
+    }
     // Push messages by role: a host takes a client's states and forces, a client takes its host's caps, states and
     // refusals (a host never cleared the refusals a client sent it: they piled up for the session).
     if (h.type == kPushCap) {
@@ -886,6 +1010,8 @@ void dup_on_sent(void* self, const void* identity, const void* data, uint32_t si
         p.recent.clear();
         // It may have come back without this mod: ask again instead of filling its unread channel 11 with copies.
         p.confirmed = false;
+        p.backlog_at.store(0, std::memory_order_relaxed);
+        p.backlog.store(-1, std::memory_order_relaxed);
         p.hellos_sent = 0;
         p.manifest_sent = false;
         g_manifest_due = true;
@@ -948,6 +1074,7 @@ void send_backlog(void* self, Send_t send)
     // If inline on render thread (map/editor), continue reporting backlog once depth exceeds the playout threshold (14)
     // so the host pacing does not accelerate to 62.5 ticks/s and create an unbounded runaway queue.
     if (map_inline_active() && depth <= 14) return;
+    depth = std::max(0, depth - playout_elastic_slack()); // what elastic batching absorbs isn't the host's to slow for
     g_last_backlog_report = now;
     uint8_t buf[sizeof(Header) + sizeof(uint32_t)];
     std::lock_guard lock(g_peers_mu);
@@ -987,6 +1114,7 @@ void dup_poll(void* self, Receive_t recv, Send_t send)
     send_backlog(self, send);
     send_manifests(self, send);
     lod_poll(self, send);
+    p1_poll(self, send);
     push_poll(self, send);
     env_poll(self, send);
     ride_poll(self, send);
@@ -1088,6 +1216,9 @@ void dup_log_status()
 {
     if (uint64_t out = g_lod_sets_out.exchange(0), in = g_lod_sets_in.exchange(0); out || in)
         swlog("net lod 5s: %llu far sets sent, %llu received", static_cast<unsigned long long>(out), static_cast<unsigned long long>(in));
+    if (uint64_t out = g_p1_chunks_out.exchange(0), in = g_p1_chunks_in.exchange(0), pres = g_pres_chunks_out.exchange(0); out || in || pres)
+        swlog("net p1 5s: %llu far logic chunks sent, %llu received, %llu presentation chunks sent", static_cast<unsigned long long>(out),
+              static_cast<unsigned long long>(in), static_cast<unsigned long long>(pres));
     std::lock_guard lock(g_peers_mu);
     for (auto& [k, p] : g_peers) {
         int i = p->index;

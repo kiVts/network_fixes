@@ -91,7 +91,7 @@ constexpr int kWatchTicks = 125; // 2 s
 constexpr double kFadeMaxM = 3.0, kFadeMaxRad = 0.35;
 
 using PreStep_t = void(__fastcall*)(uint8_t* world, uint32_t tick);
-using PreStepD_t = void(__fastcall*)(uint8_t* world, double tick); // 1.15.28 on: the tick in xmm1
+using PreStepD_t = void(__fastcall*)(uint8_t* world, double tick);
 using PostKinematic_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, const double* transform);
 using SetMasks_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, int group, int mask);
 using SetFlags_t = void(__fastcall*)(uint8_t* scene, uint8_t* so, int flags);
@@ -596,7 +596,6 @@ uint64_t g_h_claims = 0, g_h_steer = 0, g_h_denied = 0, g_h_done = 0, g_h_batche
 double g_h_max_err = 0, g_c_max_moved = 0;
 int g_claim_logs = 0, g_host_claim_logs = 0, g_joint_logs = 0;
 DWORD g_update_thread = 0; // the pre-step's thread (the kinematic detour only acts there)
-// touch census (client, update thread): swml_touched_bodies (touch_census.cpp), what it returned in this 30 s window
 using Touched_t = int(__cdecl*)(const void** out, int max);
 Touched_t g_touched = nullptr;
 DWORD g_touched_looked = 0, g_census_at = 0;
@@ -771,6 +770,12 @@ bool take(uint8_t* scene, Unit u, DWORD now)
     return true;
 }
 
+bool same_parts(const std::vector<Part>& a, const std::vector<Part>& b)
+{
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const Part& x, const Part& y) { return x.so == y.so && x.body == y.body && x.kind == y.kind; });
+}
+
 // The unit's bodies as they are now, or false if it is gone or changed (then it is forgotten, nothing restored).
 bool still_there(const RingView& objects, const RingView& vehicles, const Unit& u)
 {
@@ -791,11 +796,7 @@ bool still_there(const RingView& objects, const RingView& vehicles, const Unit& 
         if (!p.body) return false;
         current.parts.push_back(p);
     }
-    if (!complete_assembly(current) || current.parts.size() != u.parts.size()) return false;
-    for (size_t i = 0; i < current.parts.size(); i++)
-        if (current.parts[i].so != u.parts[i].so || current.parts[i].body != u.parts[i].body ||
-            current.parts[i].kind != u.parts[i].kind) return false;
-    return true;
+    return complete_assembly(current) && same_parts(current.parts, u.parts);
 }
 
 bool same_body(const Part& p)
@@ -876,6 +877,9 @@ void on_touch(uint8_t* scene, Unit cand, DWORD now, bool standing)
         }
         u.last_touch = now;
         if (u.releasing_since) { // touched again while releasing: own it again
+            // A part may have gone since it was claimed (the chassis is still there): its scene object may be freed, so
+            // nothing is posted to it. The unit stays as it is and is let go below in this tick (still_there).
+            if (!same_parts(cand.parts, u.parts)) return;
             u.releasing_since = 0;
             u.faded = false;
             for (Part& p : u.parts) drop_fade(p.so), unfreeze(scene, p);
@@ -969,8 +973,6 @@ void on_touch(uint8_t* scene, Unit cand, DWORD now, bool standing)
     }
 }
 
-// What the character touches, from physics_fixes' touch census (every body, not only the two lists'): counted by
-// where it is, and anything in neither list logged once (the first 15), so a session shows what pallets are.
 bool is_character_class(const uint8_t* body)
 {
     char cls[96];
@@ -1672,7 +1674,6 @@ void __fastcall pre_step_detour(uint8_t* world, uint32_t tick)
     g_orig_pre(world, tick);
 }
 
-// The pre-step from game 1.15.28 on (simulate: cvtsi2sd xmm1, [session + tick]; the tick it samples the pose buffers at).
 void __fastcall pre_step_detour_d(uint8_t* world, double tick)
 {
     pre_step(world);

@@ -4,6 +4,8 @@
 #include <cstring>
 
 namespace host_map {
+// The patched place in the host's tick clock and the registers it uses. The displaced bytes don't depend on where they
+// run. The clock field's position in them is replaced at install with the running game version's.
 inline constexpr uint32_t original_clock = 0xce488;
 inline constexpr uint8_t contract[] = {
     0x41,0x8b,0x86,0x88,0xe4,0x0c,0, 0x3b,0xc1, 0x0f,0x47,0xc8,

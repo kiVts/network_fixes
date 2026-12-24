@@ -15,7 +15,7 @@
 namespace {
 
 // --- piece size ------------------------------------------------------------------------
-constexpr uintptr_t kPieceSites[] = {0x140189f76, 0x14018a199}; // mov r8d, 0x7fc00
+constexpr uintptr_t kPieceSites[] = {0x140189f76, 0x14018a199};
 constexpr uint8_t kPieceBytes[] = {0x41, 0xB8, 0x00, 0xFC, 0x07, 0x00};
 constexpr uint32_t kGamePiece = 0x7fc00;
 
