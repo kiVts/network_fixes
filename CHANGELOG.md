@@ -1,3 +1,5 @@
+1.19.0: Fast vehicles and their cargo no longer lag behind; server shaders load again.
+
 1.18.0: Smoother servers when players join; less memory over hours; no repeated mod downloads.
 
 1.17.3: Clicks and seat hotkeys register reliably; joining players slow servers down far less.
